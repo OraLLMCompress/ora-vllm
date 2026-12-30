@@ -1,17 +1,17 @@
 <h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/logo-dark.svg">
-    <img alt="ora-vllm" src="docs/assets/logo-light.svg" width="480">
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/OraLLMCompress/ora-vllm/main/docs/assets/logo-dark.svg">
+    <img alt="ora-vllm" src="https://raw.githubusercontent.com/OraLLMCompress/ora-vllm/main/docs/assets/logo-light.svg" width="480">
   </picture>
 </h1>
 
-> **Coding agents:** Read [AGENTS.md](AGENTS.md) and [.agents/skills/ora-vllm/SKILL.md](.agents/skills/ora-vllm/SKILL.md) before serving, tuning, or modifying this repository.
+> **Coding agents:** Read [AGENTS.md](https://github.com/OraLLMCompress/ora-vllm/blob/main/AGENTS.md) and [.agents/skills/ora-vllm/SKILL.md](https://github.com/OraLLMCompress/ora-vllm/blob/main/.agents/skills/ora-vllm/SKILL.md) before serving, tuning, or modifying this repository.
 
 `ora-vllm` is a third-party exact-wire GGUF and EXL3 CUDA kernel plugin for vLLM by Ora Computing, running on top of unmodified `vllm` and `humming-kernels`.
 
 ## What it does
 
-- **Single resident weight copy:** Keeps exact-wire GGUF superblocks and EXL3 trellis weights in one lossless packed wire layout in VRAM. No permanent decoded weight copy lives alongside the quantized weight (large dense prefill optionally uses bounded temporary scratch of at most 64 MiB weight panel + 96 MiB activation/output; see `ORA_PREFILL_SCRATCH` in [docs/environment-variables.md](docs/environment-variables.md)).
+- **Single resident weight copy:** Keeps exact-wire GGUF superblocks and EXL3 trellis weights in one lossless packed wire layout in VRAM. No permanent decoded weight copy lives alongside the quantized weight (large dense prefill optionally uses bounded temporary scratch of at most 64 MiB weight panel + 96 MiB activation/output; see `ORA_PREFILL_SCRATCH` in [docs/environment-variables.md](https://github.com/OraLLMCompress/ora-vllm/blob/main/docs/environment-variables.md)).
 - **Direct `.gguf` streaming:** Streams raw `.gguf` files directly into `exact_wire` kernels without writing intermediate safetensors files to disk.
 - **Stock vLLM and PyPI `humming-kernels`:** Installs as a standard `vllm.general_plugins` entry point (`ora = "ora_vllm:register"`). Requires no vLLM fork and no `humming-kernels` fork.
 - **Clean kernel boundary:** `ora_vllm.kernels` imports no `vllm` modules and runs standalone for kernel benchmarking and autotuning.
@@ -61,7 +61,7 @@ ora-vllm tune /path/to/checkpoint --quick -o tuning.json
 ora-vllm serve /path/to/checkpoint --tuning-file tuning.json
 ```
 
-See [examples/muse-glimmer-30b/README.md](examples/muse-glimmer-30b/README.md) for a complete walkthrough and script to serve `Muse-Glimmer-1.5-30B` (`IQ2_XS`) with a DFlash-2 drafter.
+See [examples/muse-glimmer-30b/README.md](https://github.com/OraLLMCompress/ora-vllm/blob/main/examples/muse-glimmer-30b/README.md) for a complete walkthrough and script to serve `Muse-Glimmer-1.5-30B` (`IQ2_XS`) with a DFlash-2 drafter.
 
 ## Supported Formats and Scope
 
@@ -93,8 +93,8 @@ Prefer `ora-vllm serve` CLI flags over environment variables. Explicit CLI flags
 | `ORA_GGUF_ENGRAM_PATH` | `--engram-path` | unset | No | Standalone GGUF Engram table path (auto-discovered next to shards when unset). |
 | `ORA_ENGRAM_QUANT` | `--engram-quant` | `auto` | Yes | Host Engram table quantization (`auto`, `fp8`, or `mxfp4`). |
 
-See [docs/environment-variables.md](docs/environment-variables.md) for direct-GGUF transport variables, packing overrides, and internal diagnostic switches.
+See [docs/environment-variables.md](https://github.com/OraLLMCompress/ora-vllm/blob/main/docs/environment-variables.md) for direct-GGUF transport variables, packing overrides, and internal diagnostic switches.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party attributions (`vllm-project/humming`, `vllm-project/vllm`, `ggml-org/llama.cpp`, `gguf-py`, and `turboderp-org/exllamav3`).
+Apache-2.0. See [LICENSE](https://github.com/OraLLMCompress/ora-vllm/blob/main/LICENSE) and [NOTICE](https://github.com/OraLLMCompress/ora-vllm/blob/main/NOTICE) for third-party attributions (`vllm-project/humming`, `vllm-project/vllm`, `ggml-org/llama.cpp`, `gguf-py`, and `turboderp-org/exllamav3`).
