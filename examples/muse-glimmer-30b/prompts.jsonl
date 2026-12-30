@@ -1,0 +1,18 @@
+{"category": "code", "prompt": "Write a Python class for an LRU cache with get, put and delete, without functools. Add type hints, docstrings and a full set of pytest tests."}
+{"category": "math", "prompt": "Solve step by step: find all real solutions of x^4 - 5x^2 + 4 = 0, then of x^4 - 6x^2 + 5 = 0, then of x^4 - 10x^2 + 9 = 0. Check every solution by substitution."}
+{"category": "prose", "prompt": "Write a short story of at least 900 words about a lighthouse keeper who receives a letter addressed to someone who lived there a century ago."}
+{"category": "code", "prompt": "Write a C++17 thread pool with a fixed number of workers, a task queue and futures for the results. Show the complete header and an example program."}
+{"category": "math", "prompt": "Compute the determinant, the inverse and the eigenvalues of the matrix [[2, 1, 0], [1, 3, 1], [0, 1, 2]]. Show every step of the calculation."}
+{"category": "prose", "prompt": "Write an essay of at least 900 words on how the railway changed daily life in European towns in the nineteenth century."}
+{"category": "code", "prompt": "Write a TypeScript module that parses CSV with quoted fields, escaped quotes and line breaks inside quotes. Include the types, the parser and unit tests."}
+{"category": "math", "prompt": "A tank fills through pipe A in 6 hours and through pipe B in 9 hours, and drains through pipe C in 12 hours. Find the filling time for each combination of open pipes. Show all steps."}
+{"category": "prose", "prompt": "Write a long, vivid travel report of at least 900 words about a week of walking along a stormy northern coast."}
+{"category": "code", "prompt": "Write a SQL schema for a library with books, copies, members, loans and fines. Then write eight useful queries with joins, each with a short comment."}
+{"category": "math", "prompt": "Prove by induction that 1^2 + 2^2 + ... + n^2 = n(n+1)(2n+1)/6. Then prove by induction that 1^3 + 2^3 + ... + n^3 = (n(n+1)/2)^2. Verify both for n = 5."}
+{"category": "prose", "prompt": "Write a dialogue of at least 900 words between a retired sailor and a young painter who share a train compartment overnight."}
+{"category": "code", "prompt": "Write a Rust command-line program that counts lines, words and bytes of files like wc. Handle errors, read from standard input and include tests."}
+{"category": "math", "prompt": "Integrate x^2 e^x, x^3 ln(x) and e^x sin(x) with respect to x. Show integration by parts in full and check every result by differentiation."}
+{"category": "prose", "prompt": "Write a personal essay of at least 900 words about learning to cook from a grandmother who never wrote down a recipe."}
+{"category": "code", "prompt": "Write a Python implementation of Dijkstra's algorithm and of A* on a grid with obstacles. Add a function that prints the path and tests for both."}
+{"category": "math", "prompt": "Two dice are rolled. Work out the probability of each sum from 2 to 12, the expected value and the variance of the sum. Then do the same for the larger of the two numbers."}
+{"category": "prose", "prompt": "Write a detailed portrait of at least 900 words of a small mountain village through the four seasons of one year."}

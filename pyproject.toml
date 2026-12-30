@@ -1,0 +1,81 @@
+[build-system]
+requires = ["setuptools>=77.0.3", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ora-vllm"
+dynamic = ["version"]
+description = "Third-party exact-wire GGUF and EXL3 CUDA kernel plugin for vLLM by Ora Computing"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "Ora Computing" }]
+keywords = ["vllm", "cuda", "gguf", "exl3", "quantization", "llm", "inference"]
+classifiers = [
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "torch>=2.7",
+    "humming-kernels>=0.1.19,<0.2",
+    "numpy",
+    "safetensors",
+    "gguf",
+    "cuda-bindings",
+    "filelock",
+]
+
+[project.optional-dependencies]
+vllm = [
+    "vllm>=0.36.0,<0.37",
+    "huggingface-hub",
+]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/OraLLMCompress/ora-vllm"
+Repository = "https://github.com/OraLLMCompress/ora-vllm"
+Issues = "https://github.com/OraLLMCompress/ora-vllm/issues"
+
+[project.scripts]
+ora-vllm = "ora_vllm.cli:main"
+
+[project.entry-points."vllm.general_plugins"]
+ora = "ora_vllm:register"
+
+[tool.setuptools]
+include-package-data = true
+packages = { find = { include = ["ora_vllm", "ora_vllm.*"] } }
+
+[tool.setuptools.dynamic]
+version = { attr = "ora_vllm.__version__" }
+
+[tool.setuptools.package-data]
+"*" = [
+    "**/*.cu",
+    "**/*.cuh",
+    "**/*.cpp",
+    "**/*.h",
+    "**/*.hpp",
+]
+
+[tool.pytest.ini_options]
+addopts = "--import-mode=importlib"
+testpaths = ["tests"]
+pythonpath = ["tests"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+ignore = ["E501"]
+
+[tool.bandit]
+exclude_dirs = ["tests"]

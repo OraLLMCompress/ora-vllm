@@ -1,0 +1,77 @@
+"""NVRTC/KernelRuntime wrappers and validated launchers for the 11-rate EXL3 exact_wire MoE engine."""
+
+from __future__ import annotations
+
+from ora_vllm.kernels.exact_wire.common import build_kernel
+from ora_vllm.kernels.exact_wire.exl3_kernels.launch import (
+    _launch_exl3_decode_unchecked,
+    check_exl3_decode_args,
+    check_exl3_had128_in_args,
+    check_exl3_prefill_args,
+    launch_exl3_decode,
+    launch_exl3_had128_in,
+    launch_exl3_prefill,
+)
+from ora_vllm.kernels.exact_wire.exl3_kernels.multirate import (
+    ExactWireExl3MultiRateDecodeKernel,
+    ExactWireExl3MultiRatePrefillKernel,
+    _launch_exl3_multirate_decode_unchecked,
+    canonical_exl3_format_tuple,
+    check_exl3_multirate_decode_args,
+    check_exl3_multirate_prefill_args,
+    exl3_multirate_decode_kernel_spec,
+    exl3_multirate_prefill_kernel_spec,
+)
+from ora_vllm.kernels.exact_wire.exl3_kernels.specs import (
+    MAX_EXL3_SPLIT_K,
+    VALID_EXL3_HAD128_KTS,
+    VALID_EXL3_PREFILL_KTS,
+    CExl3ActAux,
+    CExl3OutAux,
+    CExl3PreHadAux,
+    ExactWireExl3DecodeKernel,
+    ExactWireExl3Had128InKernel,
+    ExactWireExl3PrefillKernel,
+    _exl3_trait_static_asserts,
+    _resolve_exl3_act_kind,
+    exl3_decode_kernel_spec,
+    exl3_had128_in_kernel_spec,
+    exl3_had128_in_warps,
+    exl3_prefill_kernel_spec,
+    exl3_split_partials_numel,
+)
+
+__all__ = [
+    "CExl3ActAux",
+    "CExl3OutAux",
+    "CExl3PreHadAux",
+    "ExactWireExl3DecodeKernel",
+    "ExactWireExl3Had128InKernel",
+    "ExactWireExl3MultiRateDecodeKernel",
+    "ExactWireExl3MultiRatePrefillKernel",
+    "ExactWireExl3PrefillKernel",
+    "MAX_EXL3_SPLIT_K",
+    "VALID_EXL3_HAD128_KTS",
+    "VALID_EXL3_PREFILL_KTS",
+    "_exl3_trait_static_asserts",
+    "_launch_exl3_decode_unchecked",
+    "_launch_exl3_multirate_decode_unchecked",
+    "_resolve_exl3_act_kind",
+    "build_kernel",
+    "canonical_exl3_format_tuple",
+    "check_exl3_decode_args",
+    "check_exl3_had128_in_args",
+    "check_exl3_multirate_decode_args",
+    "check_exl3_multirate_prefill_args",
+    "check_exl3_prefill_args",
+    "exl3_decode_kernel_spec",
+    "exl3_had128_in_kernel_spec",
+    "exl3_had128_in_warps",
+    "exl3_multirate_decode_kernel_spec",
+    "exl3_multirate_prefill_kernel_spec",
+    "exl3_prefill_kernel_spec",
+    "exl3_split_partials_numel",
+    "launch_exl3_decode",
+    "launch_exl3_had128_in",
+    "launch_exl3_prefill",
+]

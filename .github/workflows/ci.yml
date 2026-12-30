@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: Lint (Ruff)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Run Ruff
+        run: uvx ruff==0.17.8 check ora_vllm tests examples
+
+  security:
+    name: Security (Bandit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.13.10"
+          enable-cache: true
+          cache-dependency-glob: pyproject.toml
+      - name: Run Bandit
+        run: uvx --from "bandit[toml]==1.9.4" bandit -c pyproject.toml -r ora_vllm --severity-level medium
+
+  test-cpu:
+    name: CPU Tests (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          version: "0.13.10"
+          enable-cache: false
+          python-version: ${{ matrix.python-version }}
+      - name: Create virtual environment and install dependencies
+        run: |
+          uv venv --clear --python "${{ matrix.python-version }}"
+          uv pip install --no-cache -e ".[vllm,dev]"
+      - name: Run CPU test suite
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        run: uv run --no-sync pytest tests/cpu -q
