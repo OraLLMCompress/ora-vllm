@@ -421,3 +421,22 @@ def test_drafter_that_reports_no_loaded_weights_is_accepted(load_drafter) -> Non
 def test_drafter_that_reports_missing_weights_is_rejected(load_drafter) -> None:
     with pytest.raises(RuntimeError, match="1 runtime parameters unloaded"):
         load_drafter(_Drafter(reported={"weight"}))
+
+
+def test_gguf_tying_wins_over_the_lm_head_of_the_base_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers import Qwen3Config
+    from vllm.config.load import LoadConfig
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    def built_with_tied_embeddings(_self, vllm_config, model_config, prefix="") -> bool:
+        return model_config.hf_config.get_text_config().tie_word_embeddings
+
+    monkeypatch.setattr(gd.BaseModelLoader, "create_model", built_with_tied_embeddings)
+    untied_by_vllm = SimpleNamespace(
+        runner="generate",
+        hf_config=Qwen3Config(tie_word_embeddings=False),
+        word_embeddings_untied_by_checkpoint=True,
+    )
+    loader = gd.OraGGUFModelLoader(LoadConfig(load_format="ora_gguf"))
+    assert loader.create_model(vllm_config=None, model_config=untied_by_vllm)

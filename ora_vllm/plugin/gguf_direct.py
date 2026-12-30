@@ -452,6 +452,12 @@ class OraGGUFModelLoader(BaseModelLoader):
             return super().create_model(
                 vllm_config=draft_vcfg, model_config=model_config, prefix=prefix
             )
+        if model_config.word_embeddings_untied_by_checkpoint:
+            # vLLM unties when the base repo ships an lm_head. The weights come from the .gguf, which
+            # has none (OraGGUFConfigParser tied them), so an untied lm_head would stay uninitialized.
+            model_config.hf_config.tie_word_embeddings = True
+            model_config.hf_config.get_text_config().tie_word_embeddings = True
+            model_config.word_embeddings_untied_by_checkpoint = False
         return super().create_model(
             vllm_config=vllm_config, model_config=model_config, prefix=prefix
         )
