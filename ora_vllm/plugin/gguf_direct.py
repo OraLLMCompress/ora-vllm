@@ -452,6 +452,12 @@ class OraGGUFModelLoader(BaseModelLoader):
             return super().create_model(
                 vllm_config=draft_vcfg, model_config=model_config, prefix=prefix
             )
+        if model_config.word_embeddings_untied_by_checkpoint:
+            # vLLM unties when the base repo ships an lm_head. The weights come from the .gguf, which
+            # has none (OraGGUFConfigParser tied them), so an untied lm_head would stay uninitialized.
+            model_config.hf_config.tie_word_embeddings = True
+            model_config.hf_config.get_text_config().tie_word_embeddings = True
+            model_config.word_embeddings_untied_by_checkpoint = False
         return super().create_model(
             vllm_config=vllm_config, model_config=model_config, prefix=prefix
         )
@@ -482,9 +488,11 @@ class OraGGUFModelLoader(BaseModelLoader):
                 loader._init_ep_weight_filter(model, model_config)
                 loader._init_mm_encoder_only_weight_filter(model, model_config)
                 loaded = model.load_weights(loader.get_all_weights(model_config, model))
-                _verify_draft_runtime_completeness(
-                    model, loaded, gguf_path=str(model_config.model)
-                )
+                # Stock drafters such as DFlash-2 return None; DefaultModelLoader skips its check then too.
+                if loaded is not None:
+                    _verify_draft_runtime_completeness(
+                        model, loaded, gguf_path=str(model_config.model)
+                    )
             else:
                 loader.load_weights(model, model_config)
             return
