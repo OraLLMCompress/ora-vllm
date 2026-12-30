@@ -482,9 +482,11 @@ class OraGGUFModelLoader(BaseModelLoader):
                 loader._init_ep_weight_filter(model, model_config)
                 loader._init_mm_encoder_only_weight_filter(model, model_config)
                 loaded = model.load_weights(loader.get_all_weights(model_config, model))
-                _verify_draft_runtime_completeness(
-                    model, loaded, gguf_path=str(model_config.model)
-                )
+                # Stock drafters such as DFlash-2 return None; DefaultModelLoader skips its check then too.
+                if loaded is not None:
+                    _verify_draft_runtime_completeness(
+                        model, loaded, gguf_path=str(model_config.model)
+                    )
             else:
                 loader.load_weights(model, model_config)
             return

@@ -16,7 +16,7 @@ def file_stat_sig(st: os.stat_result) -> tuple[int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
 
 def _is_within_base_scope(candidate: Path, base_dir: Path) -> bool:
-    """Allow files inside ``base_dir`` or standard HF cache ``../../blobs`` targets."""
+    """Allow files inside ``base_dir`` or the per-repo and shared blob stores of the HF cache."""
     try:
         resolved = candidate.resolve(strict=True)
     except OSError:
@@ -24,11 +24,14 @@ def _is_within_base_scope(candidate: Path, base_dir: Path) -> bool:
     base_resolved = base_dir.resolve()
     if resolved.is_relative_to(base_resolved):
         return True
-    # HuggingFace snapshot symlinks: <repo_cache>/snapshots/<rev>/<file> -> ../../blobs/<digest>.
+    # HuggingFace snapshot symlinks: <hub>/<repo_cache>/snapshots/<rev>/<file> -> ../../blobs/<digest>,
+    # which can itself link to the store shared by all repos, <hub>/blobs/<prefix>/<digest>.
     if base_dir.parent.name == "snapshots":
-        blobs_dir = (base_dir.parent.parent / "blobs").resolve()
-        if resolved.is_relative_to(blobs_dir):
-            return True
+        repo_cache = base_dir.parent.parent
+        return any(
+            resolved.is_relative_to(blobs_dir.resolve())
+            for blobs_dir in (repo_cache / "blobs", repo_cache.parent / "blobs")
+        )
     return False
 
 

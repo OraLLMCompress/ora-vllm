@@ -380,3 +380,44 @@ def test_gguf_direct_drafter_config_and_loader_delegation(
             emb_mod._declared_vocab_quant_config("lm_head", 256, 64, allow_dflash_placeholder=True)
             is None
         )
+
+
+class _Drafter(torch.nn.Linear):
+    """Drafter whose ``load_weights`` reports ``reported``, like stock vLLM models that return a set or None."""
+
+    def __init__(self, reported: set[str] | None) -> None:
+        super().__init__(2, 2)
+        self.reported = reported
+
+    def load_weights(self, weights: list[tuple[str, torch.Tensor]]) -> set[str] | None:
+        self.load_state_dict(dict(weights))
+        return self.reported
+
+
+@pytest.fixture
+def load_drafter(monkeypatch: pytest.MonkeyPatch):
+    """Load a drafter through the path that delegates non-GGUF drafters to the default loader."""
+    from vllm.config.load import LoadConfig
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    default_loader = SimpleNamespace(
+        get_all_weights=lambda _config, _model: [("weight", torch.ones(2, 2)), ("bias", torch.ones(2))],
+        _init_ep_weight_filter=lambda _model, _config: None,
+        _init_mm_encoder_only_weight_filter=lambda _model, _config: None,
+    )
+    monkeypatch.setattr(gd, "_should_delegate_to_default_loader", lambda _config: True)
+    monkeypatch.setattr(gd.OraGGUFModelLoader, "_default_loader", lambda _self: default_loader)
+    loader = gd.OraGGUFModelLoader(LoadConfig(load_format="ora_gguf"))
+    return lambda drafter: loader.load_weights(drafter, SimpleNamespace(runner="draft", model="drafter"))
+
+
+def test_drafter_that_reports_no_loaded_weights_is_accepted(load_drafter) -> None:
+    drafter = _Drafter(reported=None)
+    load_drafter(drafter)
+    assert torch.equal(drafter.weight, torch.ones(2, 2))
+
+
+def test_drafter_that_reports_missing_weights_is_rejected(load_drafter) -> None:
+    with pytest.raises(RuntimeError, match="1 runtime parameters unloaded"):
+        load_drafter(_Drafter(reported={"weight"}))
