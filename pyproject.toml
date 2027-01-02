@@ -30,7 +30,7 @@ dependencies = [
 
 [project.optional-dependencies]
 vllm = [
-    "vllm>=0.36.0,<0.37",
+    "vllm>=0.36.0",
     "huggingface-hub",
 ]
 dev = [

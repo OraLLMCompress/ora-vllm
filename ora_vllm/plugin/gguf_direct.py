@@ -203,6 +203,16 @@ def _moe_staging_host_bytes(prep: Any) -> int:
     )
 
 
+def _sync_tie_word_embeddings(hf_cfg: Any, tied: bool) -> None:
+    """Keep ``tie_word_embeddings`` aligned with the GGUF archive across root and text configs."""
+    hf_cfg.tie_word_embeddings = tied
+    text_cfg = getattr(hf_cfg, "text_config", None)
+    if isinstance(text_cfg, dict):
+        text_cfg["tie_word_embeddings"] = tied
+    elif text_cfg is not None:
+        text_cfg.tie_word_embeddings = tied
+
+
 @register_config_parser("ora_gguf")
 class OraGGUFConfigParser(ConfigParserBase):
     """Build an in-memory ``PreTrainedConfig`` with ModelOpt GGUF ``quantization_config``
@@ -296,8 +306,10 @@ class OraGGUFConfigParser(ConfigParserBase):
             hf_cfg.quantization_config = qcfg
         elif hasattr(hf_cfg, "quantization_config"):
             hf_cfg.quantization_config = None
-        if not prep.layout.is_draft_only and "tie_word_embeddings" in cfg_dict:
-            hf_cfg.tie_word_embeddings = cfg_dict["tie_word_embeddings"]
+        gguf_tied: bool | None = None
+        if not prep.layout.is_draft_only:
+            gguf_tied = not prep.archive.has_output_weight
+            _sync_tie_word_embeddings(hf_cfg, gguf_tied)
         if "head_dtype" in cfg_dict and cfg_dict["head_dtype"] == "model":
             hf_cfg.head_dtype = "model"
         # Stash resolved paths on both root and text_config so vLLM draft config overrides
@@ -315,12 +327,6 @@ class OraGGUFConfigParser(ConfigParserBase):
                 elif hasattr(text_cfg, "quantization_config"):
                     text_cfg.quantization_config = None
                 if (
-                    not prep.layout.is_draft_only
-                    and "text_config" in cfg_dict
-                    and "tie_word_embeddings" in cfg_dict["text_config"]
-                ):
-                    text_cfg.tie_word_embeddings = cfg_dict["text_config"]["tie_word_embeddings"]
-                if (
                     "text_config" in cfg_dict
                     and cfg_dict["text_config"].get("head_dtype") == "model"
                 ):
@@ -331,6 +337,8 @@ class OraGGUFConfigParser(ConfigParserBase):
             target_cfg._ora_gguf_path = str(gguf_path)
             target_cfg._ora_base_dir = str(prep.base_dir)
             target_cfg._ora_rope_layout = rope_layout
+            if gguf_tied is not None:
+                target_cfg._ora_gguf_tie_word_embeddings = gguf_tied
         if engram_rec is not None and engram_quant is not None:
             hf_cfg._ora_engram_path = str(engram_rec.shard_path)
             hf_cfg._ora_engram_quant = engram_quant
@@ -356,9 +364,7 @@ def _build_model_name_filter(model: torch.nn.Module) -> Callable[[str], bool] | 
     return _keep
 
 
-_SHARED_VOCAB_PLACEHOLDER_NAMES = frozenset(
-    {"model.embed_tokens.weight", "embed_tokens.weight", "lm_head.weight"}
-)
+_VOCAB_SHARING_MODEL_TAGS = frozenset({"eagle_head", "dflash_head", "dspark_head"})
 
 
 def _is_mtp_draft_model(model: torch.nn.Module, hf_cfg: Any) -> bool:
@@ -369,6 +375,77 @@ def _is_mtp_draft_model(model: torch.nn.Module, hf_cfg: Any) -> bool:
     return "mtp" in mt
 
 
+def _draft_vocab_sharing_slots(model: torch.nn.Module) -> set[str]:
+    """Return exact module paths replaced by vLLM's target-vocab sharing loaders.
+
+    Uses ``vllm.compilation.backends.model_tag`` as the sole discriminator so standalone
+    AR drafters (``"draft_model"``) and unknown routes receive zero implicit exemptions:
+    - ``"eagle_head"``: ``model.embed_tokens``, ``lm_head``, and ``model.layers.<k>.shared_head.head``
+    - ``"dflash_head"``: ``model.embed_tokens`` and ``lm_head`` (also honoring ``config.has_own_lm_head``)
+    - ``"dspark_head"``: ``model.embed_tokens`` and ``lm_head`` (honoring vocab-size guards;
+      never exempts auxiliary heads such as ``markov_w2``)
+    """
+    from vllm.compilation import backends as vllm_backends
+    from vllm.config import get_current_vllm_config_or_none
+
+    model_tag = getattr(vllm_backends, "model_tag", None)
+    if model_tag not in _VOCAB_SHARING_MODEL_TAGS:
+        return set()
+
+    shares_embed = not bool(getattr(model, "has_own_embed_tokens", False))
+    has_own_head = bool(getattr(model, "has_own_lm_head", False))
+    if model_tag == "dflash_head":
+        has_own_head = has_own_head or bool(
+            getattr(getattr(model, "config", None), "has_own_lm_head", False)
+        )
+    shares_head = not has_own_head
+
+    # Mirror dspark/utils.py vocab-size guards strictly for DSpark; require positive
+    # target/draft vocab-size evidence before exempting DSpark vocab placeholders.
+    if model_tag == "dspark_head" and (shares_embed or shares_head):
+        vcfg = get_current_vllm_config_or_none()
+        spec_cfg = getattr(vcfg, "speculative_config", None) if vcfg is not None else None
+        draft_mc = getattr(spec_cfg, "draft_model_config", None) if spec_cfg is not None else None
+        target_mc = getattr(vcfg, "model_config", None) if vcfg is not None else None
+        get_t_vocab = getattr(target_mc, "get_vocab_size", None)
+        get_d_vocab = getattr(draft_mc, "get_vocab_size", None)
+        if not (callable(get_t_vocab) and callable(get_d_vocab)):
+            shares_embed = False
+            shares_head = False
+        else:
+            target_vocab = int(get_t_vocab())
+            draft_vocab = int(get_d_vocab())
+            draft_hf = getattr(draft_mc, "hf_config", None)
+            draft_out_vocab = int(getattr(draft_hf, "draft_vocab_size", None) or draft_vocab)
+            if draft_vocab > target_vocab:
+                shares_embed = False
+            if draft_out_vocab != target_vocab:
+                shares_head = False
+
+    slot_paths: set[str] = set()
+    draft_inner = getattr(model, "model", None)
+    if shares_embed and isinstance(draft_inner, torch.nn.Module):
+        if isinstance(getattr(draft_inner, "embed_tokens", None), torch.nn.Module):
+            slot_paths.add("model.embed_tokens")
+
+    if shares_head:
+        if isinstance(getattr(model, "lm_head", None), torch.nn.Module):
+            slot_paths.add("lm_head")
+        if model_tag == "eagle_head" and isinstance(draft_inner, torch.nn.Module):
+            layers = getattr(draft_inner, "layers", None)
+            layer_pairs: Any = ()
+            if isinstance(layers, torch.nn.ModuleDict):
+                layer_pairs = layers.items()
+            elif isinstance(layers, torch.nn.ModuleList):
+                layer_pairs = enumerate(layers)
+            for key, layer in layer_pairs:
+                sh = getattr(layer, "shared_head", None)
+                if isinstance(getattr(sh, "head", None), torch.nn.Module):
+                    slot_paths.add(f"model.layers.{key}.shared_head.head")
+
+    return slot_paths
+
+
 def _verify_draft_runtime_completeness(
     model: torch.nn.Module,
     loaded: set[str] | None,
@@ -376,52 +453,49 @@ def _verify_draft_runtime_completeness(
     gguf_path: str | Path,
 ) -> None:
     """Confirm every non-placeholder runtime parameter on a direct GGUF draft was loaded."""
-    from vllm.model_executor.layers.vocab_parallel_embedding import (
-        ParallelLMHead,
-        VocabParallelEmbedding,
-    )
-
     from ora_vllm.plugin.linear import OraLinearMethod
     from ora_vllm.plugin.moe import OraExactWireMoEMethod, OraExpertBucketsMoEMethod
 
-    # Map every parameter object to its owning module so we can distinguish Ora quantized
-    # modules (verified strictly by their own shard-level process_weights_after_loading)
-    # and confirmed shared vocab placeholders from plain uninitialized weights.
-    ora_quant_param_names: set[str] = set()
-    placeholder_param_names: set[str] = set()
-    has_own_embed = getattr(model, "has_own_embed_tokens", True)
-    has_own_head = getattr(model, "has_own_lm_head", True)
+    shared_slot_paths = _draft_vocab_sharing_slots(model)
 
-    for mod_name, mod in model.named_modules():
+    # Traverse with remove_duplicate=False so aliased modules/parameters are judged per slot.
+    # OraLinearMethod validates only tensors tagged with `ora_param_name` (ordinary biases stay
+    # required); Ora MoE methods enforce has_bias=False and validate all expert weight shards.
+    name_to_pid: dict[str, int] = {}
+    required_name_by_pid: dict[int, str] = {}
+
+    for mod_path, mod in model.named_modules(remove_duplicate=False):
         qm = getattr(mod, "quant_method", None)
-        if isinstance(qm, (OraLinearMethod, OraExactWireMoEMethod, OraExpertBucketsMoEMethod)):
-            for pname, _ in mod.named_parameters(recurse=False):
-                ora_quant_param_names.add(f"{mod_name}.{pname}" if mod_name else pname)
-        if isinstance(mod, ParallelLMHead) and not has_own_head:
-            for pname, _ in mod.named_parameters(recurse=False):
-                placeholder_param_names.add(f"{mod_name}.{pname}" if mod_name else pname)
-        elif isinstance(mod, VocabParallelEmbedding) and not isinstance(mod, ParallelLMHead) and not has_own_embed:
-            for pname, _ in mod.named_parameters(recurse=False):
-                placeholder_param_names.add(f"{mod_name}.{pname}" if mod_name else pname)
-
-    required_plain: set[str] = set()
-    for pname, _param in model.named_parameters():
-        if pname in ora_quant_param_names or pname in placeholder_param_names:
-            continue
-        if pname in _SHARED_VOCAB_PLACEHOLDER_NAMES and (not has_own_embed or not has_own_head):
-            continue
-        required_plain.add(pname)
+        is_ora_linear = isinstance(qm, OraLinearMethod) and bool(
+            getattr(qm, "_track_completeness", False)
+        )
+        is_ora_moe = isinstance(qm, OraExpertBucketsMoEMethod) or (
+            isinstance(qm, OraExactWireMoEMethod)
+            and bool(getattr(qm, "_track_completeness", False))
+        )
+        is_shared_slot = mod_path in shared_slot_paths
+        for pname, param in mod.named_parameters(recurse=False, remove_duplicate=False):
+            full_name = f"{mod_path}.{pname}" if mod_path else pname
+            pid = id(param)
+            name_to_pid[full_name] = pid
+            is_ora_managed = is_ora_moe or (
+                is_ora_linear and getattr(param, "ora_param_name", None) is not None
+            )
+            if not (is_ora_managed or is_shared_slot):
+                required_name_by_pid.setdefault(pid, full_name)
 
     if loaded is None:
-        if required_plain:
+        if required_name_by_pid:
             raise RuntimeError(
                 f"Direct GGUF draft loader {type(model).__name__}.load_weights() returned None "
-                f"with {len(required_plain)} unverified parameters for {gguf_path}"
+                f"with {len(required_name_by_pid)} unverified parameters for {gguf_path}"
             )
         return
 
-    loaded_set = set(loaded)
-    missing_plain = sorted(required_plain - loaded_set)
+    loaded_pids = {name_to_pid[name] for name in loaded if name in name_to_pid}
+    missing_plain = sorted(
+        name for pid, name in required_name_by_pid.items() if pid not in loaded_pids
+    )
     if missing_plain:
         raise RuntimeError(
             f"Direct GGUF draft loader left {len(missing_plain)} runtime parameters unloaded "
@@ -439,10 +513,15 @@ class OraGGUFModelLoader(BaseModelLoader):
     def create_model(
         self, vllm_config: VllmConfig, model_config: ModelConfig, prefix: str = ""
     ) -> torch.nn.Module:
-        if (
-            getattr(model_config, "runner", None) == "draft"
-            and not _should_delegate_to_default_loader(model_config)
-        ):
+        is_delegated = _should_delegate_to_default_loader(model_config)
+        if not is_delegated:
+            hf_cfg = model_config.hf_config
+            stashed_tied = getattr(hf_cfg, "_ora_gguf_tie_word_embeddings", None)
+            if stashed_tied is not None:
+                _sync_tie_word_embeddings(hf_cfg, bool(stashed_tied))
+                if getattr(model_config, "word_embeddings_untied_by_checkpoint", False):
+                    model_config.word_embeddings_untied_by_checkpoint = False
+        if getattr(model_config, "runner", None) == "draft" and not is_delegated:
             # Isolate draft quantization state before initialize_model() runs so stock MTP
             # classes reading vllm_config.quant_config directly receive the draft's own config
             # while retaining target model_config metadata (e.g. backbone layer count).
@@ -452,12 +531,6 @@ class OraGGUFModelLoader(BaseModelLoader):
             return super().create_model(
                 vllm_config=draft_vcfg, model_config=model_config, prefix=prefix
             )
-        if model_config.word_embeddings_untied_by_checkpoint:
-            # vLLM unties when the base repo ships an lm_head. The weights come from the .gguf, which
-            # has none (OraGGUFConfigParser tied them), so an untied lm_head would stay uninitialized.
-            model_config.hf_config.tie_word_embeddings = True
-            model_config.hf_config.get_text_config().tie_word_embeddings = True
-            model_config.word_embeddings_untied_by_checkpoint = False
         return super().create_model(
             vllm_config=vllm_config, model_config=model_config, prefix=prefix
         )
@@ -479,22 +552,7 @@ class OraGGUFModelLoader(BaseModelLoader):
                 "ora-vllm: delegating non-GGUF draft model %s weight loading to DefaultModelLoader",
                 model_config.model,
             )
-            loader = self._default_loader()
-            if (
-                getattr(model_config, "runner", None) == "draft"
-                and hasattr(loader, "get_all_weights")
-                and hasattr(loader, "_init_ep_weight_filter")
-            ):
-                loader._init_ep_weight_filter(model, model_config)
-                loader._init_mm_encoder_only_weight_filter(model, model_config)
-                loaded = model.load_weights(loader.get_all_weights(model_config, model))
-                # Stock drafters such as DFlash-2 return None; DefaultModelLoader skips its check then too.
-                if loaded is not None:
-                    _verify_draft_runtime_completeness(
-                        model, loaded, gguf_path=str(model_config.model)
-                    )
-            else:
-                loader.load_weights(model, model_config)
+            self._default_loader().load_weights(model, model_config)
             return
         hf_cfg = model_config.hf_config
         stashed_gguf = getattr(hf_cfg, "_ora_gguf_path", None)
