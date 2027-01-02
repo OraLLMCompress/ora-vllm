@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -28,13 +27,10 @@ from ora_vllm.kernels.exact_wire.moe import (
 )
 from ora_vllm.kernels.formats.exl3 import resolve_exl3_spec
 from ora_vllm.kernels.formats.gguf.exact_wire import CHUNK_K, EXACT_WIRE_SPECS, ROWS
-from ora_vllm.kernels.tune.quick.cells import DEFAULT_M_GRID, MMA_TOL, MoePassTuneCell
+from ora_vllm.kernels.tune.quick.cells import DEFAULT_M_GRID, MoePassTuneCell
+from ora_vllm.kernels.tune.quick.search import SearchStatus, search_m_point
 from ora_vllm.kernels.tune.quick.synthetic import _synthetic_moe_exl3_wire, _synthetic_moe_gguf_wire
-from ora_vllm.kernels.tune.quick.timing import (
-    _abba_confirm,
-    _rel_l2,
-    _time_graphed_l2_cold,
-)
+from ora_vllm.kernels.tune.quick.timing import _deadline_expired, _time_graphed_l2_cold
 from ora_vllm.kernels.tune.store import TuningStore, exact_moe_pass_key
 
 logger = logging.getLogger("ora_vllm.tune.quick")
@@ -239,7 +235,7 @@ def tune_moe_pass_cell(
 
     num_slots = 3
     for m in pass_ms:
-        if deadline is not None and time.monotonic() >= deadline:
+        if _deadline_expired(deadline):
             break
         if cell.family == "gguf":
             base = plan_schedule(
@@ -268,6 +264,7 @@ def tune_moe_pass_cell(
             )
         cands = _moe_pass_candidates(cell, m, base, arch.sm_major, direct_max_m, prefill_min_m)[:max_candidates]
         if not cands:
+            del ws
             continue
 
         xs = [torch.randn(m, cell.hidden, device=device, dtype=cell.act_dtype) * 0.25 for _ in range(num_slots)]
@@ -284,32 +281,40 @@ def tune_moe_pass_cell(
         ]
         outs = [torch.zeros((m, cell.hidden), device=device, dtype=cell.act_dtype) for _ in range(num_slots)]
 
-        outs[0].zero_()
-        ref = experts(xs[0], ids_list[0], wts_list[0], outputs=outs[0], workspace=ws, schedule=base).clone()
-        torch.cuda.synchronize(device)
+        sched_to_knobs = {sched: kb for kb, sched in cands}
+        cand_scheds = [sched for _, sched in cands]
 
-        valid_cands: list[tuple[dict[str, Any], ExactWireSchedule]] = []
-        timed_out = False
-        for kb, sched in cands:
-            if deadline is not None and time.monotonic() >= deadline:
-                timed_out = True
-                break
-            try:
-                outs[0].zero_()
-                got = experts(xs[0], ids_list[0], wts_list[0], outputs=outs[0], workspace=ws, schedule=sched)
-                torch.cuda.synchronize(device)
-                if _rel_l2(got, ref) <= MMA_TOL:
-                    valid_cands.append((kb, sched))
-                else:
-                    logger.debug("ora-vllm tune: rejected MoE pass candidate %s at M=%d", kb, m)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("ora-vllm tune: MoE pass candidate %s failed at M=%d (%s)", kb, m, exc)
-                continue
-        if timed_out:
-            break
-        if not valid_cands:
-            store.put_exact_dense(arch.sm_version, key, m, {"_base": True})
-            continue
+        def _make_pass_ref(
+            _experts=experts,
+            _xs=xs,
+            _ids=ids_list,
+            _wts=wts_list,
+            _outs=outs,
+            _ws=ws,
+            _base=base,
+        ) -> torch.Tensor:
+            _outs[0].zero_()
+            ref = _experts(
+                _xs[0], _ids[0], _wts[0], outputs=_outs[0], workspace=_ws, schedule=_base
+            ).clone()
+            torch.cuda.synchronize(device)
+            return ref
+
+        def _run_pass_once(
+            sched: ExactWireSchedule,
+            _experts=experts,
+            _xs=xs,
+            _ids=ids_list,
+            _wts=wts_list,
+            _outs=outs,
+            _ws=ws,
+        ) -> torch.Tensor:
+            _outs[0].zero_()
+            got = _experts(
+                _xs[0], _ids[0], _wts[0], outputs=_outs[0], workspace=_ws, schedule=sched
+            )
+            torch.cuda.synchronize(device)
+            return got
 
         def _make_pass_timer(
             sched: ExactWireSchedule,
@@ -331,28 +336,29 @@ def tune_moe_pass_cell(
 
             return _t
 
-        base_us = _make_pass_timer(base)()
-        best_kb: dict[str, Any] | None = None
-        best_sched, best_us = base, base_us
-        for kb, sched in valid_cands:
-            if deadline is not None and time.monotonic() >= deadline:
-                timed_out = True
-                break
-            cand_us = _make_pass_timer(sched)()
-            if cand_us < best_us:
-                best_kb, best_sched, best_us = kb, sched, cand_us
-
-        accepted = False
-        if best_kb is not None and best_sched != base and not timed_out:
-            ok, gain, drift = _abba_confirm(_make_pass_timer(base), _make_pass_timer(best_sched), min_gain=min_gain)
-            if ok:
-                store.put_exact_dense(arch.sm_version, key, m, best_kb)
-                winners[m] = {"plan": best_kb, "gain": round(gain, 4), "drift": round(drift, 4)}
-                accepted = True
-        if not accepted and not timed_out:
-            store.put_exact_dense(arch.sm_version, key, m, {"_base": True})
-        if timed_out:
+        res = search_m_point(
+            label=f"moe_pass:{key}",
+            m=m,
+            base=base,
+            cands=cand_scheds,
+            make_ref=_make_pass_ref,
+            run_once=_run_pass_once,
+            make_timer=_make_pass_timer,
+            min_gain=min_gain,
+            deadline=deadline,
+            strict_deadline=False,
+        )
+        del _make_pass_ref, _run_pass_once, _make_pass_timer, xs, ids_list, wts_list, outs, ws
+        if res.status is SearchStatus.TIMED_OUT:
             break
+        if res.status is SearchStatus.WINNER:
+            if res.plan is None:
+                raise RuntimeError("search_m_point returned WINNER without a plan")
+            best_kb = sched_to_knobs[res.plan]
+            store.put_exact_dense(arch.sm_version, key, m, best_kb)
+            winners[m] = {"plan": best_kb, "gain": round(res.gain, 4), "drift": round(res.drift, 4)}
+        else:
+            store.put_exact_dense(arch.sm_version, key, m, {"_base": True})
 
     torch.cuda.empty_cache()
     return winners

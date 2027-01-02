@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import time
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, TypeVar
 
@@ -50,9 +49,10 @@ from ora_vllm.kernels.ops.routes import (
     gguf_exact_prefill_mode,
     gguf_exact_route,
 )
-from ora_vllm.kernels.tune.quick.cells import DEFAULT_M_GRID, MMA_TOL, TuneCell
+from ora_vllm.kernels.tune.quick.cells import DEFAULT_M_GRID, TuneCell
+from ora_vllm.kernels.tune.quick.search import SearchStatus, search_m_point
 from ora_vllm.kernels.tune.quick.synthetic import _synthetic_gguf_wire
-from ora_vllm.kernels.tune.quick.timing import _abba_confirm, _rel_l2, _time_graphed_l2_cold
+from ora_vllm.kernels.tune.quick.timing import _deadline_expired, _time_graphed_l2_cold
 from ora_vllm.kernels.tune.store import TuningStore, exact_dense_key, exact_exl3_key
 
 logger = logging.getLogger("ora_vllm.tune.quick")
@@ -105,10 +105,6 @@ def _prioritize_groups(
             if limit is not None and added >= limit:
                 break
     return ordered
-
-
-def _deadline_expired(deadline: float | None) -> bool:
-    return deadline is not None and time.monotonic() >= deadline
 
 
 def _dense_m_grid(cell: TuneCell, m_grid: Sequence[int], arch: Arch) -> list[int]:
@@ -433,56 +429,21 @@ def _tune_m_point(
     stage2_cands: Callable[[_PlanT], Sequence[_PlanT]] | None = None,
 ) -> tuple[_PlanT, float, float] | None:
     """Validate, time, optionally Stage-2 refine, and ABBA-confirm one dense M point."""
-    if _deadline_expired(deadline):
-        return None
-    ref = run_once(base).clone()
-
-    def _filter_valid(plans: Sequence[_PlanT]) -> list[_PlanT]:
-        ok_plans: list[_PlanT] = []
-        for p in plans:
-            if _deadline_expired(deadline):
-                break
-            try:
-                err = _rel_l2(run_once(p), ref)
-                if err <= MMA_TOL:
-                    ok_plans.append(p)
-                else:
-                    logger.debug("%s M=%d: rejecting candidate %s (rel_l2=%.4g > %.4g)", label, m, p, err, MMA_TOL)
-            except Exception as exc:
-                logger.debug("%s M=%d: skipping candidate %s (%s)", label, m, p, exc)
-        return ok_plans
-
-    valid_cands = _filter_valid(cands)
-    if _deadline_expired(deadline) or (not valid_cands and stage2_cands is None):
-        return None
-
-    base_timer = make_timer(base)
-    base_us = base_timer()
-    best_p, best_us = base, base_us
-    for p in valid_cands:
-        if _deadline_expired(deadline):
-            return None
-        cand_us = make_timer(p)()
-        if cand_us < best_us:
-            best_p, best_us = p, cand_us
-
-    if stage2_cands is not None and not _deadline_expired(deadline):
-        extra = _filter_valid(stage2_cands(best_p))
-        for p in extra:
-            if _deadline_expired(deadline):
-                return None
-            cand_us = make_timer(p)()
-            if cand_us < best_us:
-                best_p, best_us = p, cand_us
-
-    if best_p == base or _deadline_expired(deadline):
-        return None
-    ok, gain, drift = _abba_confirm(
-        base_timer, make_timer(best_p), min_gain=min_gain, deadline=deadline
+    res = search_m_point(
+        label=label,
+        m=m,
+        base=base,
+        cands=cands,
+        run_once=run_once,
+        make_timer=make_timer,
+        min_gain=min_gain,
+        deadline=deadline,
+        stage2_cands=stage2_cands,
+        strict_deadline=True,
     )
-    if not ok or _deadline_expired(deadline):
-        return None
-    return best_p, gain, drift
+    if res.status is SearchStatus.WINNER and res.plan is not None:
+        return res.plan, res.gain, res.drift
+    return None
 
 
 def tune_cell(

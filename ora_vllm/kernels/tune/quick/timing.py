@@ -10,6 +10,10 @@ from typing import Any
 import torch
 
 
+def _deadline_expired(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
 def _rel_l2(got: torch.Tensor, ref: torch.Tensor) -> float:
     if not torch.isfinite(got).all():
         return float("inf")
@@ -59,6 +63,38 @@ def _time_graphed_l2_cold(
         return float(statistics.median(times_us))
 
 
+def _abba_confirm_status(
+    time_base: Callable[[], float],
+    time_cand: Callable[[], float],
+    *,
+    min_gain: float = 0.015,
+    drift_mult: float = 2.0,
+    deadline: float | None = None,
+) -> tuple[bool, bool, float, float]:
+    """Symmetric ABBA paired confirmation: ``(accepted, timed_out, gain, base_aa_drift)``."""
+    if _deadline_expired(deadline):
+        return False, True, 0.0, 0.0
+    b0 = time_base()
+    if _deadline_expired(deadline):
+        return False, True, 0.0, 0.0
+    c0 = time_cand()
+    if _deadline_expired(deadline):
+        return False, True, 0.0, 0.0
+    c1 = time_cand()
+    if _deadline_expired(deadline):
+        return False, True, 0.0, 0.0
+    b1 = time_base()
+    if _deadline_expired(deadline):
+        return False, True, 0.0, 0.0
+    base_mid = 0.5 * (b0 + b1)
+    cand_mid = 0.5 * (c0 + c1)
+    drift = abs(b0 - b1) / max(base_mid, 1e-9)
+    gain = (base_mid - cand_mid) / max(base_mid, 1e-9)
+    both_win = (c0 < b0) and (c1 < b1)
+    ok = both_win and gain >= max(min_gain, drift_mult * drift)
+    return ok, False, gain, drift
+
+
 def _abba_confirm(
     time_base: Callable[[], float],
     time_cand: Callable[[], float],
@@ -68,29 +104,13 @@ def _abba_confirm(
     deadline: float | None = None,
 ) -> tuple[bool, float, float]:
     """Symmetric ABBA paired confirmation: ``(accepted, gain, base_aa_drift)``."""
-    def _expired() -> bool:
-        return deadline is not None and time.monotonic() >= deadline
-
-    if _expired():
-        return False, 0.0, 0.0
-    b0 = time_base()
-    if _expired():
-        return False, 0.0, 0.0
-    c0 = time_cand()
-    if _expired():
-        return False, 0.0, 0.0
-    c1 = time_cand()
-    if _expired():
-        return False, 0.0, 0.0
-    b1 = time_base()
-    if _expired():
-        return False, 0.0, 0.0
-    base_mid = 0.5 * (b0 + b1)
-    cand_mid = 0.5 * (c0 + c1)
-    drift = abs(b0 - b1) / max(base_mid, 1e-9)
-    gain = (base_mid - cand_mid) / max(base_mid, 1e-9)
-    both_win = (c0 < b0) and (c1 < b1)
-    ok = both_win and gain >= max(min_gain, drift_mult * drift)
+    ok, _timed_out, gain, drift = _abba_confirm_status(
+        time_base,
+        time_cand,
+        min_gain=min_gain,
+        drift_mult=drift_mult,
+        deadline=deadline,
+    )
     return ok, gain, drift
 
 
