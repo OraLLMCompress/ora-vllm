@@ -380,7 +380,7 @@ def _discover_cells_from_checkpoint(
             )
 
             def _resolve_exl3_header_prefix(pfx: str):
-                # Match serving precedence (recipe.py): explicit shard rule -> explicit HF rule ->
+                # Match serving precedence (recipe/resolve.py): explicit shard rule -> explicit HF rule ->
                 # explicit fused rule -> top-level default.
                 direct_cands: list[str] = []
                 fused_cands: list[str] = []

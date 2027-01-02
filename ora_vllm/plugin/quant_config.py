@@ -31,7 +31,6 @@ from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.linear import (
     LinearBase,
-    StackedColumnParallelLinear,
     UnquantizedLinearMethod,
     register_weight_loader_v2_supported_method,
 )
@@ -47,6 +46,7 @@ from vllm.transformers_utils.config import get_safetensors_params_metadata
 from ora_vllm.kernels.exact_wire import precompile
 from ora_vllm.plugin.compat import maybe_install_sm89_dsa_compat
 from ora_vllm.plugin.compile_cache import key_compile_cache
+from ora_vllm.plugin.completeness import collect_missing_stacked_shards
 from ora_vllm.plugin.embedding import (
     OraGGUFEmbeddingMethod,
     _HostUnquantizedEmbeddingMethod,
@@ -427,16 +427,7 @@ class _TrackedUnquantizedLinearMethod(UnquantizedLinearMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         weight_loaded = self._weight_loaded
         self._weight_loaded = False
-        missing_shards: list[str] = []
-        if isinstance(layer, StackedColumnParallelLinear):
-            bias = getattr(layer, "bias", None)
-            if (
-                isinstance(bias, torch.Tensor)
-                and bias.numel() > 0
-                and "bias" not in layer.loaded_shard_ids
-            ):
-                missing_shards.append("bias")
-            missing_shards.extend(layer.pop_missing_shards())
+        missing_shards = collect_missing_stacked_shards(layer)
         weight = getattr(layer, "weight", None)
         if isinstance(weight, torch.Tensor) and weight.numel() > 0 and not weight_loaded:
             raise RuntimeError(

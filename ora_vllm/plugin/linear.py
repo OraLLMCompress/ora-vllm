@@ -70,6 +70,7 @@ from ora_vllm.kernels.ops.routes import (
     gguf_exact_prefill_mode,
 )
 from ora_vllm.plugin import segments as seg_mod
+from ora_vllm.plugin.completeness import collect_missing_stacked_shards
 from ora_vllm.plugin.recipe import (
     ExactWireExl3Spec,
     ExactWireGgufSpec,
@@ -621,14 +622,7 @@ class OraLinearMethod(LinearMethodBase):
             if isinstance(layer, StackedColumnParallelLinear) and hasattr(
                 layer, "loaded_shard_ids"
             ):
-                bias = getattr(layer, "bias", None)
-                if (
-                    isinstance(bias, torch.Tensor)
-                    and bias.numel() > 0
-                    and "bias" not in layer.loaded_shard_ids
-                ):
-                    missing.append("bias")
-                missing.extend(layer.pop_missing_shards())
+                missing.extend(collect_missing_stacked_shards(layer))
             if missing:
                 raise ValueError(
                     f"{self.prefix}: missing {len(missing)} required dense tensors before packing "

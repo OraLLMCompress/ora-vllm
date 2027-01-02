@@ -502,3 +502,19 @@ def fingerprint_gguf_inputs(
             base_shard_stats_out[spath] = (bst_sig, bdigest)
 
     return h.hexdigest()
+
+
+def _verify_open_shard_unchanged(
+    shard_path: Path, fh: Any, expected: tuple[tuple[int, int, int, int], bytes]
+) -> None:
+    expected_stat, expected_digest = expected
+    cur_stat = file_stat_sig(os.fstat(fh.fileno()))
+    if cur_stat == expected_stat:
+        return
+    # Re-hash the open descriptor if stat changed (e.g. atomic replace or in-place write).
+    fh.seek(0)
+    cur_digest = hashlib.file_digest(fh, "sha256").digest()
+    if cur_digest != expected_digest:
+        raise RuntimeError(
+            f"GGUF shard changed between fingerprinting and packing: {shard_path}"
+        )
