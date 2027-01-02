@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -15,7 +16,6 @@ def test_gguf_direct_drafter_config_and_loader_delegation(
 ) -> None:
     """Direct ora_gguf config parser and model loader delegate separate non-GGUF drafters cleanly."""
     import struct
-    from typing import Any
 
     import huggingface_hub
     import vllm.transformers_utils.config as vllm_cfg_mod
@@ -267,6 +267,15 @@ def test_gguf_direct_drafter_config_and_loader_delegation(
         def download_model(self, mc: Any) -> None:
             delegated.append(("download", self.load_config.load_format, str(mc.model)))
 
+        def _init_ep_weight_filter(self, _model: Any, _mc: Any) -> None:
+            raise AssertionError("Must not call private _init_ep_weight_filter()")
+
+        def _init_mm_encoder_only_weight_filter(self, _model: Any, _mc: Any) -> None:
+            raise AssertionError("Must not call private _init_mm_encoder_only_weight_filter()")
+
+        def get_all_weights(self, _mc: Any, _model: Any) -> Any:
+            raise AssertionError("Must not call get_all_weights() directly")
+
         def load_weights(self, model: Any, mc: Any) -> None:
             delegated.append(("load", self.load_config.load_format, str(mc.model)))
 
@@ -394,49 +403,585 @@ class _Drafter(torch.nn.Linear):
         return self.reported
 
 
-@pytest.fixture
-def load_drafter(monkeypatch: pytest.MonkeyPatch):
-    """Load a drafter through the path that delegates non-GGUF drafters to the default loader."""
+def test_delegated_non_gguf_drafter_uses_stock_default_loader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-GGUF drafters delegate directly to stock DefaultModelLoader.load_weights()."""
     from vllm.config.load import LoadConfig
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
     from ora_vllm.plugin import gguf_direct as gd
 
-    default_loader = SimpleNamespace(
-        get_all_weights=lambda _config, _model: [("weight", torch.ones(2, 2)), ("bias", torch.ones(2))],
-        _init_ep_weight_filter=lambda _model, _config: None,
-        _init_mm_encoder_only_weight_filter=lambda _model, _config: None,
+    real_default = DefaultModelLoader(LoadConfig(load_format="auto"))
+    monkeypatch.setattr(
+        real_default,
+        "get_all_weights",
+        lambda _mc, _m: [("weight", torch.ones(2, 2)), ("bias", torch.ones(2))],
     )
-    monkeypatch.setattr(gd, "_should_delegate_to_default_loader", lambda _config: True)
-    monkeypatch.setattr(gd.OraGGUFModelLoader, "_default_loader", lambda _self: default_loader)
+    monkeypatch.setattr(real_default, "_init_ep_weight_filter", lambda _m, _mc: None)
+    monkeypatch.setattr(real_default, "_init_mm_encoder_only_weight_filter", lambda _m, _mc: None)
+    monkeypatch.setattr(gd, "_should_delegate_to_default_loader", lambda _mc: True)
+    monkeypatch.setattr(gd.OraGGUFModelLoader, "_default_loader", lambda _self: real_default)
+
     loader = gd.OraGGUFModelLoader(LoadConfig(load_format="ora_gguf"))
-    return lambda drafter: loader.load_weights(drafter, SimpleNamespace(runner="draft", model="drafter"))
+    mc_plain = SimpleNamespace(runner="draft", model="drafter", quantization=None)
+
+    # Stock DFlash-2-style drafter returning None is accepted cleanly by stock DefaultModelLoader.
+    drafter_none = _Drafter(reported=None)
+    loader.load_weights(drafter_none, mc_plain)
+    assert torch.equal(drafter_none.weight, torch.ones(2, 2))
+
+    # Plain torch.nn.Module parameter omission triggers stock DefaultModelLoader tracking;
+    # stock tracking exempts modules whose quant_method defines process_weights_after_loading
+    # (including vLLM's UnquantizedLinearMethod) and skips quantized models by default.
+    with pytest.raises(ValueError, match="not initialized from checkpoint"):
+        loader.load_weights(_Drafter(reported={"weight"}), mc_plain)
+
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+    class _VllmUnquantizedLinearDrafter(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.proj = torch.nn.Linear(2, 2, bias=False)
+            self.proj.quant_method = UnquantizedLinearMethod()
+
+        def load_weights(self, weights: Any) -> set[str]:
+            for _ in weights:
+                pass
+            return set()
+
+    # Verify accepted stock DefaultModelLoader behavior on real vLLM UnquantizedLinearMethod.
+    loader.load_weights(_VllmUnquantizedLinearDrafter(), mc_plain)
+
+    mc_quant = SimpleNamespace(runner="draft", model="drafter", quantization="modelopt_fp8")
+    drafter_q = _Drafter(reported={"weight"})
+    loader.load_weights(drafter_q, mc_quant)
+    assert torch.equal(drafter_q.weight, torch.ones(2, 2))
 
 
-def test_drafter_that_reports_no_loaded_weights_is_accepted(load_drafter) -> None:
+def test_direct_gguf_draft_completeness_rejects_none_and_missing_plain_params() -> None:
+    from ora_vllm.plugin import gguf_direct as gd
+
     drafter = _Drafter(reported=None)
-    load_drafter(drafter)
-    assert torch.equal(drafter.weight, torch.ones(2, 2))
-
-
-def test_drafter_that_reports_missing_weights_is_rejected(load_drafter) -> None:
+    with pytest.raises(RuntimeError, match="returned None with 2 unverified parameters"):
+        gd._verify_draft_runtime_completeness(drafter, None, gguf_path="/tmp/draft.gguf")
     with pytest.raises(RuntimeError, match="1 runtime parameters unloaded"):
-        load_drafter(_Drafter(reported={"weight"}))
+        gd._verify_draft_runtime_completeness(drafter, {"weight"}, gguf_path="/tmp/draft.gguf")
+    gd._verify_draft_runtime_completeness(drafter, {"weight", "bias"}, gguf_path="/tmp/draft.gguf")
 
 
-def test_gguf_tying_wins_over_the_lm_head_of_the_base_repo(monkeypatch: pytest.MonkeyPatch) -> None:
-    from transformers import Qwen3Config
+def test_direct_gguf_draft_completeness_requires_bias_on_ora_linear_layer() -> None:
+    """OraLinearMethod validates only `ora_param_name` tensors; ordinary biases stay required."""
+    from ora_vllm.plugin import gguf_direct as gd
+    from ora_vllm.plugin.linear import OraLinearMethod
+
+    class _OraBiasedLinear(torch.nn.Module):
+        def __init__(self, *, track_completeness: bool = True) -> None:
+            super().__init__()
+            qm = object.__new__(OraLinearMethod)
+            qm._track_completeness = track_completeness
+            self.quant_method = qm
+            self.qweight = torch.nn.Parameter(torch.zeros(4, dtype=torch.uint8), requires_grad=False)
+            self.qweight.ora_param_name = "qweight"
+            self.bias = torch.nn.Parameter(torch.zeros(4), requires_grad=False)
+
+    class _DraftWithBias(torch.nn.Module):
+        def __init__(self, *, track_completeness: bool = True) -> None:
+            super().__init__()
+            self.proj = _OraBiasedLinear(track_completeness=track_completeness)
+
+    draft = _DraftWithBias(track_completeness=True)
+    with pytest.raises(RuntimeError, match="proj.bias"):
+        gd._verify_draft_runtime_completeness(draft, set(), gguf_path="/tmp/qwen2_draft.gguf")
+    gd._verify_draft_runtime_completeness(draft, {"proj.bias"}, gguf_path="/tmp/qwen2_draft.gguf")
+
+    # When OraLinearMethod shard tracking is disabled, qweight is NOT silently exempted either.
+    untracked = _DraftWithBias(track_completeness=False)
+    with pytest.raises(RuntimeError, match="proj.qweight"):
+        gd._verify_draft_runtime_completeness(untracked, {"proj.bias"}, gguf_path="/tmp/qwen2_draft.gguf")
+
+
+def _make_stub_vocab_classes() -> tuple[type[torch.nn.Module], type[torch.nn.Module]]:
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        VocabParallelEmbedding,
+    )
+
+    class _StubEmbed(VocabParallelEmbedding):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+            self.weight = torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+
+    class _StubLMHead(ParallelLMHead):
+        def __init__(self) -> None:
+            torch.nn.Module.__init__(self)
+            self.weight = torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+
+    return _StubEmbed, _StubLMHead
+
+
+@pytest.mark.parametrize(
+    ("model_tag", "has_own_embed", "has_own_head", "cfg_own_head", "expected_required"),
+    [
+        # Standalone AR and unknown/backbone routes never get implicit vocab exemptions.
+        ("draft_model", None, None, False, {"model.embed_tokens.weight", "lm_head.weight"}),
+        ("draft_model", False, False, False, {"model.embed_tokens.weight", "lm_head.weight"}),
+        ("backbone", False, False, False, {"model.embed_tokens.weight", "lm_head.weight"}),
+        # Eligible EAGLE/MTP drafter defaults missing has_own_* flags to shared and splits embed/head.
+        ("eagle_head", None, None, False, set()),
+        ("eagle_head", False, True, False, {"lm_head.weight"}),
+        ("eagle_head", True, False, False, {"model.embed_tokens.weight"}),
+        # config.has_own_lm_head applies only to DFlash, not EAGLE.
+        ("eagle_head", False, False, True, set()),
+        ("dflash_head", None, None, False, set()),
+        ("dflash_head", False, False, True, {"lm_head.weight"}),
+        ("dspark_head", None, None, False, set()),
+        ("dspark_head", False, True, False, {"lm_head.weight"}),
+    ],
+)
+def test_direct_gguf_draft_vocab_ownership_by_loader_tag(
+    monkeypatch: pytest.MonkeyPatch,
+    model_tag: str,
+    has_own_embed: bool | None,
+    has_own_head: bool | None,
+    cfg_own_head: bool,
+    expected_required: set[str],
+) -> None:
+    """Draft vocab exemptions follow each vLLM loader's exact model_tag contract."""
+    from vllm.compilation import backends as vllm_backends
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    stub_embed, stub_head = _make_stub_vocab_classes()
+
+    class _TaggedDraft(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.config = SimpleNamespace(has_own_lm_head=cfg_own_head)
+            if has_own_embed is not None:
+                self.has_own_embed_tokens = has_own_embed
+            if has_own_head is not None:
+                self.has_own_lm_head = has_own_head
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = stub_embed()
+            self.lm_head = stub_head()
+
+    draft = _TaggedDraft()
+    import vllm.config as vllm_config_mod
+
+    matched_vcfg = SimpleNamespace(
+        model_config=SimpleNamespace(get_vocab_size=lambda: 1024),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                get_vocab_size=lambda: 1024,
+                hf_config=SimpleNamespace(draft_vocab_size=None),
+            )
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_backends, "model_tag", model_tag)
+        if model_tag == "dspark_head":
+            mp.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: matched_vcfg)
+        if expected_required:
+            with pytest.raises(RuntimeError, match="runtime parameters unloaded"):
+                gd._verify_draft_runtime_completeness(draft, set(), gguf_path="/tmp/draft.gguf")
+        gd._verify_draft_runtime_completeness(draft, expected_required, gguf_path="/tmp/draft.gguf")
+
+
+def test_direct_gguf_draft_eagle_nested_head_and_no_root_embed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Per-layer shared_head.head is exempt only on EAGLE, and root embed_tokens is never exempt."""
+    import vllm.config as vllm_config_mod
+    from vllm.compilation import backends as vllm_backends
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    stub_embed, stub_head = _make_stub_vocab_classes()
+
+    class _PerLayerHead(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shared_head = torch.nn.Module()
+            self.shared_head.head = stub_head()
+            self.norm = torch.nn.Parameter(torch.zeros(2), requires_grad=False)
+
+    class _NestedHeadDraft(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = stub_embed()
+            self.model.layers = torch.nn.ModuleDict({"0": _PerLayerHead()})
+            self.lm_head = stub_head()
+
+    nested = _NestedHeadDraft()
+    matched_vcfg = SimpleNamespace(
+        model_config=SimpleNamespace(get_vocab_size=lambda: 1024),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(
+                get_vocab_size=lambda: 1024,
+                hf_config=SimpleNamespace(draft_vocab_size=None),
+            )
+        ),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: matched_vcfg)
+        mp.setattr(vllm_backends, "model_tag", "eagle_head")
+        gd._verify_draft_runtime_completeness(
+            nested, {"model.layers.0.norm"}, gguf_path="/tmp/mtp.gguf"
+        )
+        for tag in ("dflash_head", "dspark_head"):
+            mp.setattr(vllm_backends, "model_tag", tag)
+            with pytest.raises(RuntimeError, match="model.layers.0.shared_head.head.weight"):
+                gd._verify_draft_runtime_completeness(
+                    nested, {"model.layers.0.norm"}, gguf_path="/tmp/draft.gguf"
+                )
+
+    class _RootEmbedDraft(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.embed_tokens = stub_embed()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_backends, "model_tag", "eagle_head")
+        with pytest.raises(RuntimeError, match="embed_tokens.weight"):
+            gd._verify_draft_runtime_completeness(
+                _RootEmbedDraft(), set(), gguf_path="/tmp/root.gguf"
+            )
+
+
+def test_direct_gguf_draft_dspark_markov_w2_and_vocab_size_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """DSpark keeps markov_w1/markov_w2 required, requires positive vocab-size evidence, and
+    scopes input/output vocab-size guards strictly to dspark_head."""
+    import vllm.config as vllm_config_mod
+    from vllm.compilation import backends as vllm_backends
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    stub_embed, stub_head = _make_stub_vocab_classes()
+
+    class _DSparkDraft(torch.nn.Module):
+        has_own_embed_tokens = False
+        has_own_lm_head = False
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = stub_embed()
+            self.lm_head = stub_head()
+            self.markov_head = torch.nn.Module()
+            self.markov_head.markov_w1 = stub_embed()
+            self.markov_head.markov_w2 = stub_head()
+
+    def _vcfg(target_v: int, draft_v: int, draft_out_v: int | None = None) -> Any:
+        return SimpleNamespace(
+            model_config=SimpleNamespace(get_vocab_size=lambda: target_v),
+            speculative_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(
+                    get_vocab_size=lambda: draft_v,
+                    hf_config=SimpleNamespace(draft_vocab_size=draft_out_v),
+                )
+            ),
+        )
+
+    dspark = _DSparkDraft()
+    markov_only = {"markov_head.markov_w1.weight", "markov_head.markov_w2.weight"}
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_backends, "model_tag", "dspark_head")
+
+        # Missing VllmConfig fails closed on dspark_head (no unverified vocab exemption).
+        mp.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: None)
+        with pytest.raises(RuntimeError, match="lm_head.weight|model.embed_tokens.weight"):
+            gd._verify_draft_runtime_completeness(dspark, markov_only, gguf_path="/tmp/dspark.gguf")
+
+        # Matched vocab sizes allow sharing embed_tokens & lm_head, but markov_w2 stays required.
+        mp.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: _vcfg(1024, 1024))
+        with pytest.raises(RuntimeError, match="markov_head.markov_w2.weight"):
+            gd._verify_draft_runtime_completeness(
+                dspark, {"markov_head.markov_w1.weight"}, gguf_path="/tmp/dspark.gguf"
+            )
+        gd._verify_draft_runtime_completeness(dspark, markov_only, gguf_path="/tmp/dspark.gguf")
+
+        # Larger draft input vocab blocks embed_tokens sharing on dspark_head.
+        mp.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: _vcfg(1024, 2048, 1024))
+        with pytest.raises(RuntimeError, match="model.embed_tokens.weight"):
+            gd._verify_draft_runtime_completeness(dspark, markov_only, gguf_path="/tmp/dspark.gguf")
+        gd._verify_draft_runtime_completeness(
+            dspark, markov_only | {"model.embed_tokens.weight"}, gguf_path="/tmp/dspark.gguf"
+        )
+
+        # Trimmed draft output vocab blocks lm_head sharing on dspark_head.
+        mp.setattr(vllm_config_mod, "get_current_vllm_config_or_none", lambda: _vcfg(1024, 1024, 256))
+        with pytest.raises(RuntimeError, match="lm_head.weight"):
+            gd._verify_draft_runtime_completeness(dspark, markov_only, gguf_path="/tmp/dspark.gguf")
+        gd._verify_draft_runtime_completeness(
+            dspark, markov_only | {"lm_head.weight"}, gguf_path="/tmp/dspark.gguf"
+        )
+
+        # Vocab-size guards do NOT leak onto eagle_head or dflash_head.
+        for tag in ("eagle_head", "dflash_head"):
+            mp.setattr(vllm_backends, "model_tag", tag)
+            gd._verify_draft_runtime_completeness(dspark, markov_only, gguf_path="/tmp/other.gguf")
+
+
+def test_direct_gguf_draft_completeness_handles_aliased_modules_and_params(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Aliased modules/parameters are judged per slot and matched by parameter identity."""
+    from vllm.compilation import backends as vllm_backends
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    # 1. Negative: owned lm_head sharing the exact same nn.Module as shared model.embed_tokens.
+    class _AliasedModuleDraft(torch.nn.Module):
+        has_own_embed_tokens = False
+        has_own_lm_head = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            shared_mod = torch.nn.Linear(2, 2, bias=False)
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = shared_mod
+            self.lm_head = shared_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_backends, "model_tag", "eagle_head")
+        aliased_mod = _AliasedModuleDraft()
+        with pytest.raises(RuntimeError, match="lm_head.weight"):
+            gd._verify_draft_runtime_completeness(aliased_mod, set(), gguf_path="/tmp/alias_mod.gguf")
+        gd._verify_draft_runtime_completeness(
+            aliased_mod, {"lm_head.weight"}, gguf_path="/tmp/alias_mod.gguf"
+        )
+
+    # 2. Negative: owned lm_head sharing a Parameter object with shared model.embed_tokens.
+    class _AliasedParamMixedDraft(torch.nn.Module):
+        has_own_embed_tokens = False
+        has_own_lm_head = True
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Linear(2, 2, bias=False)
+            self.lm_head = torch.nn.Linear(2, 2, bias=False)
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_backends, "model_tag", "eagle_head")
+        aliased_p = _AliasedParamMixedDraft()
+        with pytest.raises(RuntimeError, match="lm_head.weight"):
+            gd._verify_draft_runtime_completeness(aliased_p, set(), gguf_path="/tmp/alias_p.gguf")
+
+    # 3. Positive: tied owned vocab (standalone AR) reported under the second alias ("lm_head.weight").
+    class _TiedOwnedARDraft(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model = torch.nn.Module()
+            self.model.embed_tokens = torch.nn.Linear(2, 2, bias=False)
+            self.lm_head = torch.nn.Linear(2, 2, bias=False)
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    with monkeypatch.context() as mp:
+        mp.setattr(vllm_backends, "model_tag", "draft_model")
+        tied_ar = _TiedOwnedARDraft()
+        gd._verify_draft_runtime_completeness(
+            tied_ar, {"lm_head.weight"}, gguf_path="/tmp/tied_ar.gguf"
+        )
+        gd._verify_draft_runtime_completeness(
+            tied_ar, {"model.embed_tokens.weight"}, gguf_path="/tmp/tied_ar.gguf"
+        )
+
+
+def test_gguf_config_parser_bidirectional_tie_word_embeddings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """OraGGUFConfigParser syncs tie_word_embeddings in both directions (object & dict text_config)
+    and leaves draft-only archives untagged."""
+    import vllm.transformers_utils.config as vllm_cfg_mod
+    from transformers import PreTrainedConfig, Qwen3Config
+
+    from ora_vllm.plugin import gguf_direct as gd
+
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text("{}", encoding="utf-8")
+    gguf_file = tmp_path / "model.gguf"
+    gguf_file.write_bytes(b"GGUF")
+    monkeypatch.setenv("ORA_GGUF_BASE_MODEL", str(base_dir))
+
+    parser = gd.OraGGUFConfigParser()
+    for has_output_weight, base_tied, expected_tied in (
+        (False, False, True),
+        (True, True, False),
+    ):
+        fake_prep = SimpleNamespace(
+            base_dir=base_dir,
+            base_config={"text_config": {"model_type": "qwen3", "tie_word_embeddings": base_tied}},
+            archive=SimpleNamespace(
+                tensors={"output.weight": object()} if has_output_weight else {},
+                shards=(),
+                has_output_weight=has_output_weight,
+            ),
+            layout=SimpleNamespace(is_draft_only=False),
+            quantized_layers={},
+            gguf_embeddings={},
+            plans={},
+        )
+        monkeypatch.setattr(gd, "prepare_gguf_stream", lambda *_a, _p=fake_prep, **_kw: _p)
+
+        # 1. Nested PreTrainedConfig object text_config (real multimodal config shape).
+        monkeypatch.setattr(
+            vllm_cfg_mod,
+            "get_config",
+            lambda *_a, _bt=base_tied, **_kw: PreTrainedConfig(
+                tie_word_embeddings=_bt,
+                text_config=Qwen3Config(tie_word_embeddings=_bt),
+            ),
+        )
+        _cfg_dict, hf_cfg_obj = parser.parse(gguf_file, trust_remote_code=False)
+        assert hf_cfg_obj.tie_word_embeddings is expected_tied
+        assert hf_cfg_obj.text_config.tie_word_embeddings is expected_tied
+        assert hf_cfg_obj._ora_gguf_tie_word_embeddings is expected_tied
+        assert hf_cfg_obj.text_config._ora_gguf_tie_word_embeddings is expected_tied
+
+        # 2. Dict text_config fallback stays synchronized without crashing.
+        monkeypatch.setattr(
+            vllm_cfg_mod,
+            "get_config",
+            lambda *_a, _bt=base_tied, **_kw: PreTrainedConfig(
+                tie_word_embeddings=_bt,
+                text_config={"model_type": "qwen3", "tie_word_embeddings": _bt},
+            ),
+        )
+        _cfg_dict, hf_cfg_dict = parser.parse(gguf_file, trust_remote_code=False)
+        assert hf_cfg_dict.tie_word_embeddings is expected_tied
+        assert hf_cfg_dict.text_config["tie_word_embeddings"] is expected_tied
+        assert hf_cfg_dict._ora_gguf_tie_word_embeddings is expected_tied
+
+    # 3. Draft-only archive does NOT stash _ora_gguf_tie_word_embeddings or mutate tying.
+    draft_only_prep = SimpleNamespace(
+        base_dir=base_dir,
+        base_config={"tie_word_embeddings": False},
+        archive=SimpleNamespace(tensors={}, shards=(), has_output_weight=False),
+        layout=SimpleNamespace(is_draft_only=True),
+        quantized_layers={},
+        gguf_embeddings={},
+        plans={},
+    )
+    monkeypatch.setattr(gd, "prepare_gguf_stream", lambda *_a, **_kw: draft_only_prep)
+    monkeypatch.setattr(
+        vllm_cfg_mod, "get_config", lambda *_a, **_kw: Qwen3Config(tie_word_embeddings=False)
+    )
+    _cfg_dict, hf_cfg_draft = parser.parse(gguf_file, trust_remote_code=False)
+    assert hf_cfg_draft.tie_word_embeddings is False
+    assert not hasattr(hf_cfg_draft, "_ora_gguf_tie_word_embeddings")
+
+
+def test_gguf_tying_bidirectional_sync_across_root_and_text_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """create_model() enforces stashed GGUF tying for targets & GGUF drafts, while preserving
+    delegated non-GGUF drafters and untagged draft-only configs."""
+    from transformers import PreTrainedConfig, Qwen3Config
+    from vllm.config import VllmConfig
     from vllm.config.load import LoadConfig
 
     from ora_vllm.plugin import gguf_direct as gd
 
-    def built_with_tied_embeddings(_self, vllm_config, model_config, prefix="") -> bool:
-        return model_config.hf_config.get_text_config().tie_word_embeddings
+    def capture_tying(
+        _self, vllm_config, model_config, prefix=""
+    ) -> tuple[bool, bool, bool]:
+        hf_cfg = model_config.hf_config
+        tc = getattr(hf_cfg, "text_config", None)
+        if isinstance(tc, dict):
+            tc_tied = bool(tc["tie_word_embeddings"])
+        elif tc is not None:
+            tc_tied = bool(tc.tie_word_embeddings)
+        else:
+            tc_tied = bool(hf_cfg.get_text_config().tie_word_embeddings)
+        return (
+            bool(hf_cfg.tie_word_embeddings),
+            tc_tied,
+            bool(getattr(model_config, "word_embeddings_untied_by_checkpoint", False)),
+        )
 
-    monkeypatch.setattr(gd.BaseModelLoader, "create_model", built_with_tied_embeddings)
-    untied_by_vllm = SimpleNamespace(
+    monkeypatch.setattr(gd.BaseModelLoader, "create_model", capture_tying)
+    monkeypatch.setattr(VllmConfig, "get_quantization_config", staticmethod(lambda _mc, _lc: None))
+    loader = gd.OraGGUFModelLoader(LoadConfig(load_format="ora_gguf"))
+
+    # 1. Tied GGUF target overrides vLLM's untying from base HF repo (nested object text_config).
+    tied_target_cfg = PreTrainedConfig(
+        tie_word_embeddings=False,
+        text_config=Qwen3Config(tie_word_embeddings=False),
+    )
+    tied_target_cfg._ora_gguf_tie_word_embeddings = True
+    tied_target_mc = SimpleNamespace(
         runner="generate",
+        model="Qwen/Qwen3-0.6B",
+        hf_config=tied_target_cfg,
+        word_embeddings_untied_by_checkpoint=True,
+    )
+    assert loader.create_model(vllm_config=None, model_config=tied_target_mc) == (
+        True,
+        True,
+        False,
+    )
+
+    # 2. Untied GGUF target (has output.weight) overrides a tied base HF config (including dict text_config).
+    untied_dict_cfg = PreTrainedConfig(
+        tie_word_embeddings=True,
+        text_config={"model_type": "qwen3", "tie_word_embeddings": True},
+    )
+    untied_dict_cfg._ora_gguf_tie_word_embeddings = False
+    untied_dict_mc = SimpleNamespace(
+        runner="generate",
+        model="org/multimodal-model",
+        hf_config=untied_dict_cfg,
+        word_embeddings_untied_by_checkpoint=False,
+    )
+    assert loader.create_model(vllm_config=None, model_config=untied_dict_mc) == (
+        False,
+        False,
+        False,
+    )
+
+    # 3. Direct .gguf standalone drafter restores tied embeddings before the draft branch returns.
+    gguf_draft_cfg = Qwen3Config(tie_word_embeddings=False)
+    gguf_draft_cfg._ora_gguf_path = "/tmp/qwen3_06b.gguf"
+    gguf_draft_cfg._ora_gguf_tie_word_embeddings = True
+    gguf_draft_mc = SimpleNamespace(
+        runner="draft",
+        model="Qwen/Qwen3-0.6B",
+        hf_config=gguf_draft_cfg,
+        word_embeddings_untied_by_checkpoint=True,
+    )
+    assert loader.create_model(
+        vllm_config=SimpleNamespace(quant_config=None), model_config=gguf_draft_mc
+    ) == (True, True, False)
+
+    # 4. Draft-only GGUF config without _ora_gguf_tie_word_embeddings is not forcibly tied.
+    draft_only_cfg = Qwen3Config(tie_word_embeddings=False)
+    draft_only_cfg._ora_gguf_path = "/tmp/mtp_only.gguf"
+    draft_only_mc = SimpleNamespace(
+        runner="draft",
+        model="org/mtp-only",
+        hf_config=draft_only_cfg,
+        word_embeddings_untied_by_checkpoint=True,
+    )
+    assert loader.create_model(
+        vllm_config=SimpleNamespace(quant_config=None), model_config=draft_only_mc
+    ) == (False, False, True)
+
+    # 5. Delegated non-GGUF safetensors drafter keeps vLLM's untied lm_head intact.
+    non_gguf_draft_mc = SimpleNamespace(
+        runner="draft",
+        model="Qwen/Qwen3-0.6B",
         hf_config=Qwen3Config(tie_word_embeddings=False),
         word_embeddings_untied_by_checkpoint=True,
     )
-    loader = gd.OraGGUFModelLoader(LoadConfig(load_format="ora_gguf"))
-    assert loader.create_model(vllm_config=None, model_config=untied_by_vllm)
+    assert loader.create_model(vllm_config=None, model_config=non_gguf_draft_mc) == (
+        False,
+        False,
+        True,
+    )
