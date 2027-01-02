@@ -446,23 +446,31 @@ def _draft_vocab_sharing_slots(model: torch.nn.Module) -> set[str]:
     return slot_paths
 
 
-def _verify_draft_runtime_completeness(
+def _find_unloaded_plain_params(
     model: torch.nn.Module,
     loaded: set[str] | None,
     *,
-    gguf_path: str | Path,
-) -> None:
-    """Confirm every non-placeholder runtime parameter on a direct GGUF draft was loaded."""
+    shared_slot_paths: set[str] | frozenset[str] = frozenset(),
+    name_predicate: Callable[[str], bool] | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Return ``(required_names, missing_params, missing_shards)`` for non-exempt parameters.
+
+    Traverses with ``remove_duplicate=False`` so aliased modules and parameters are judged per
+    slot and matched by ``Parameter`` identity, and drains vLLM's native
+    ``StackedColumnParallelLinear.pop_missing_shards()`` receipts to detect partially loaded
+    fused weights and biases. ``OraLinearMethod`` validates only tensors tagged with
+    ``ora_param_name`` (ordinary biases stay required); Ora MoE methods enforce
+    ``has_bias=False`` and validate all expert shards when tracking is enabled.
+    """
+    from vllm.model_executor.layers.linear import StackedColumnParallelLinear
+
     from ora_vllm.plugin.linear import OraLinearMethod
     from ora_vllm.plugin.moe import OraExactWireMoEMethod, OraExpertBucketsMoEMethod
 
-    shared_slot_paths = _draft_vocab_sharing_slots(model)
-
-    # Traverse with remove_duplicate=False so aliased modules/parameters are judged per slot.
-    # OraLinearMethod validates only tensors tagged with `ora_param_name` (ordinary biases stay
-    # required); Ora MoE methods enforce has_bias=False and validate all expert weight shards.
     name_to_pid: dict[str, int] = {}
     required_name_by_pid: dict[int, str] = {}
+    missing_shards: list[str] = []
+    seen_stacked_mods: set[int] = set()
 
     for mod_path, mod in model.named_modules(remove_duplicate=False):
         qm = getattr(mod, "quant_method", None)
@@ -474,32 +482,154 @@ def _verify_draft_runtime_completeness(
             and bool(getattr(qm, "_track_completeness", False))
         )
         is_shared_slot = mod_path in shared_slot_paths
+        if (
+            not is_shared_slot
+            and id(mod) not in seen_stacked_mods
+            and isinstance(mod, StackedColumnParallelLinear)
+            and hasattr(mod, "loaded_shard_ids")
+        ):
+            tracked_params = list(mod.loaded_shard_ids.keys())
+            if name_predicate is None or any(
+                name_predicate(f"{mod_path}.{p}" if mod_path else p)
+                for p in tracked_params
+            ):
+                seen_stacked_mods.add(id(mod))
+                for shard_name in mod.pop_missing_shards():
+                    full_shard = f"{mod_path}.{shard_name}" if mod_path else shard_name
+                    if name_predicate is None or name_predicate(full_shard):
+                        missing_shards.append(full_shard)
         for pname, param in mod.named_parameters(recurse=False, remove_duplicate=False):
             full_name = f"{mod_path}.{pname}" if mod_path else pname
             pid = id(param)
             name_to_pid[full_name] = pid
+            if name_predicate is not None and not name_predicate(full_name):
+                continue
             is_ora_managed = is_ora_moe or (
                 is_ora_linear and getattr(param, "ora_param_name", None) is not None
             )
             if not (is_ora_managed or is_shared_slot):
                 required_name_by_pid.setdefault(pid, full_name)
 
+    required_names = sorted(required_name_by_pid.values())
+    missing_shards.sort()
     if loaded is None:
-        if required_name_by_pid:
-            raise RuntimeError(
-                f"Direct GGUF draft loader {type(model).__name__}.load_weights() returned None "
-                f"with {len(required_name_by_pid)} unverified parameters for {gguf_path}"
-            )
-        return
+        return required_names, required_names, missing_shards
 
     loaded_pids = {name_to_pid[name] for name in loaded if name in name_to_pid}
-    missing_plain = sorted(
+    missing = sorted(
         name for pid, name in required_name_by_pid.items() if pid not in loaded_pids
     )
+    return required_names, missing, missing_shards
+
+
+def _verify_draft_runtime_completeness(
+    model: torch.nn.Module,
+    loaded: set[str] | None,
+    *,
+    gguf_path: str | Path,
+) -> None:
+    """Confirm every non-placeholder runtime parameter and stacked shard on a GGUF draft loaded."""
+    shared_slot_paths = _draft_vocab_sharing_slots(model)
+    required_names, missing_plain, missing_shards = _find_unloaded_plain_params(
+        model, loaded, shared_slot_paths=shared_slot_paths
+    )
+    if missing_shards:
+        raise RuntimeError(
+            f"Direct GGUF draft loader left {len(missing_shards)} stacked parameter shard(s) "
+            f"unloaded from {gguf_path}: {missing_shards[:6]}"
+        )
+    if loaded is None:
+        if required_names:
+            raise RuntimeError(
+                f"Direct GGUF draft loader {type(model).__name__}.load_weights() returned None "
+                f"with {len(required_names)} unverified parameters for {gguf_path}"
+            )
+        return
     if missing_plain:
         raise RuntimeError(
             f"Direct GGUF draft loader left {len(missing_plain)} runtime parameters unloaded "
             f"from {gguf_path}: {missing_plain[:6]}"
+        )
+
+
+def _matches_any_prefix(name: str, prefixes: tuple[str, ...]) -> bool:
+    return any(name.startswith(p) or f".{p}" in name for p in prefixes)
+
+
+def _verify_base_weight_completeness(
+    model: torch.nn.Module,
+    loaded: set[str] | None,
+    *,
+    layout: Any,
+    yielded_names: set[str] | None = None,
+    base_weight_names: set[str] | None = None,
+) -> None:
+    """Confirm locally materialized non-LM (e.g. vision) groups, params, and stacked shards loaded."""
+    all_prefixes: list[str] = list(layout.copy_base_prefixes)
+    for grp in layout.required_base_weight_groups:
+        all_prefixes.extend(grp)
+    prefix_tuple = tuple(dict.fromkeys(all_prefixes))
+    if not prefix_tuple:
+        return
+    required_names, missing_params, missing_shards = _find_unloaded_plain_params(
+        model,
+        loaded,
+        name_predicate=lambda name: _matches_any_prefix(name, prefix_tuple),
+    )
+    if not required_names:
+        # Later pipeline-parallel ranks stub non-LM towers with StageMissingLayer.
+        return
+    if missing_shards:
+        raise RuntimeError(
+            f"Direct GGUF loader left {len(missing_shards)} required non-LM stacked shard(s) "
+            f"unloaded in {type(model).__name__}: {missing_shards[:6]}"
+        )
+    materialized_groups = [
+        grp
+        for grp in layout.required_base_weight_groups
+        if any(_matches_any_prefix(p, grp) for p in required_names)
+    ]
+    if loaded is None:
+        if materialized_groups:
+            raise RuntimeError(
+                f"Direct GGUF loader {type(model).__name__}.load_weights() returned None "
+                f"with {len(required_names)} unverified non-LM parameters "
+                f"(required groups: {materialized_groups})"
+            )
+        if base_weight_names is not None and yielded_names is not None:
+            missing_streamed = sorted(base_weight_names - yielded_names)
+            if missing_streamed:
+                raise RuntimeError(
+                    f"Direct GGUF loader {type(model).__name__}.load_weights() returned None "
+                    f"and did not stream {len(missing_streamed)} base non-LM tensor(s): "
+                    f"{missing_streamed[:6]}"
+                )
+        logger.warning(
+            "Direct GGUF loader %s.load_weights() returned None; completeness not verified "
+            "(checked stacked-shard receipts on loaded params%s for %d non-LM parameters)",
+            type(model).__name__,
+            (
+                f" and {len(base_weight_names)} streamed base tensors"
+                if base_weight_names is not None and yielded_names is not None
+                else ""
+            ),
+            len(required_names),
+        )
+        return
+    missing_groups = [
+        grp
+        for grp in materialized_groups
+        if not any(_matches_any_prefix(k, grp) for k in loaded)
+    ]
+    if missing_groups:
+        raise RuntimeError(
+            f"Direct GGUF loader did not load required non-LM weight groups "
+            f"{missing_groups} into {type(model).__name__}"
+        )
+    if missing_params:
+        raise RuntimeError(
+            f"Direct GGUF loader left {len(missing_params)} required non-LM runtime parameters "
+            f"unloaded in {type(model).__name__}: {missing_params[:6]}"
         )
 
 
@@ -668,17 +798,13 @@ class OraGGUFModelLoader(BaseModelLoader):
             return
 
         if not skip_base and prep.layout.requires_base_weights() and prep.base_weight_slices:
-            loaded_set = set(loaded) if loaded is not None else set()
-            missing_groups = [
-                grp
-                for grp in prep.layout.required_base_weight_groups
-                if not any(k.startswith(grp) or f".{grp}" in k for k in loaded_set)
-            ]
-            if missing_groups:
-                raise RuntimeError(
-                    f"Direct GGUF loader did not load required non-LM weight groups "
-                    f"{missing_groups} into {type(model).__name__}"
-                )
+            _verify_base_weight_completeness(
+                model,
+                loaded,
+                layout=prep.layout,
+                yielded_names=yielded_names,
+                base_weight_names=set(prep.base_weight_slices),
+            )
         engram_rec = resolve_engram_record(
             prep.archive.tensors,
             prep.archive.shards,

@@ -93,6 +93,8 @@ _NEMOCHONK_VISION_PREFIXES: tuple[str, ...] = (
     "patch_merger.",
     "pre_mm_projector_norm.",
     "mm_embeddings.vision_",
+    "mm_embeddings.patch_merger.",
+    "mm_embeddings.pre_mm_projector_norm.",
 )
 
 

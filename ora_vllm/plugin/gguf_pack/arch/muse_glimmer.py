@@ -23,6 +23,7 @@ _MUSE_VISION_PREFIXES: tuple[str, ...] = (
     "model.vision_projection.",
     "model.perception_emb_norm.",
     "vision_tower.",
+    "vision_encoder.",
     "vision_adapter.",
     "vision_projection.",
 )
@@ -33,7 +34,7 @@ class _MuseGlimmerLayout(ArchLayout):
     allowed_model_types = ("muse_glimmer", "muse_glimmer_text")
     copy_base_prefixes = _MUSE_VISION_PREFIXES
     required_base_weight_groups = (
-        ("model.vision_tower.", "vision_tower.", "model.vision_encoder."),
+        ("model.vision_tower.", "vision_tower.", "model.vision_encoder.", "vision_encoder."),
         ("model.vision_adapter.", "vision_adapter."),
         ("model.vision_projection.", "vision_projection."),
     )
