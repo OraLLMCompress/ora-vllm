@@ -419,3 +419,667 @@ def test_moe_tuning_store_resolution_and_cli_discovery(tmp_path: Path) -> None:
         if isinstance(c, MoeDecodeTuneCell) and c.fmt == "IQ2_XXS" and c.act_kind == 0
     ]
     assert len(dd_cells) == 1 and dd_cells[0].e_local == 60
+
+
+def test_search_m_point_strict_deadlines_default_check_and_stage2(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify strict deadline boundaries, default rel_l2 validation, and Stage-2 refinement."""
+    import ora_vllm.kernels.tune.quick.timing as timing_mod
+    from ora_vllm.kernels.tune.quick.search import SearchResult, SearchStatus, search_m_point
+
+    ones = torch.ones(4, 4)
+    bad = torch.full((4, 4), 5.0)
+    times = {"base": 100.0, "c1": 80.0, "c1_s2": 60.0, "base_s2": 70.0}
+
+    with pytest.raises(ValueError, match="WINNER"):
+        SearchResult(SearchStatus.WINNER, plan=None)
+
+    now = [0.0]
+    monkeypatch.setattr(timing_mod.time, "monotonic", lambda: now[0])
+
+    # 1. Expired before base -> TIMED_OUT with zero run_once calls.
+    now[0] = 10.0
+    events: list[str] = []
+    res = search_m_point(
+        label="dense",
+        m=1,
+        base="base",
+        cands=["c1"],
+        run_once=lambda p: events.append(f"run:{p}") or ones,
+        make_timer=lambda p: lambda: events.append(f"time:{p}") or times[p],
+        min_gain=0.05,
+        deadline=10.0,
+        strict_deadline=True,
+    )
+    assert res.status is SearchStatus.TIMED_OUT and events == []
+
+    # 2. Default _rel_l2 rejects numerically bad candidate; Stage 2 still refines base on empty Stage 1.
+    now[0] = 0.0
+    res_bad_s2 = search_m_point(
+        label="dense",
+        m=16,
+        base="base",
+        cands=["bad"],
+        run_once=lambda p: bad if p == "bad" else ones,
+        make_timer=lambda p: lambda: times[p],
+        min_gain=0.05,
+        deadline=10.0,
+        stage2_cands=lambda p: [f"{p}_s2"],
+        strict_deadline=True,
+    )
+    assert res_bad_s2.status is SearchStatus.WINNER and res_bad_s2.plan == "base_s2"
+
+    # 3. Stage 2 refines Stage-1 winner with no extra post-filter clock read.
+    reads = [0]
+
+    def _counting_clock() -> float:
+        reads[0] += 1
+        return 0.0
+
+    monkeypatch.setattr(timing_mod.time, "monotonic", _counting_clock)
+    res_s2 = search_m_point(
+        label="dense",
+        m=64,
+        base="base",
+        cands=["c1"],
+        run_once=lambda _p: ones,
+        make_timer=lambda p: lambda: times[p],
+        min_gain=0.05,
+        deadline=10.0,
+        stage2_cands=lambda p: [f"{p}_s2"],
+        strict_deadline=True,
+    )
+    assert res_s2.status is SearchStatus.WINNER and res_s2.plan == "c1_s2"
+    # Expected clock reads: 1 pre-base + 1 s1-val + 1 post-s1 + 1 s1-time + 1 pre-s2 + 1 s2-val +
+    # 1 s2-time + 1 pre-abba + 5 inside _abba_confirm_status + 1 post-abba = 14.
+    assert reads[0] == 14
+
+    # 3b. Failed ABBA (gain too small) does not read the clock again after _abba_confirm_status;
+    #     validation expiry still runs the strict post-validation clock check.
+    reads[0] = 0
+    res_fail_abba = search_m_point(
+        label="dense",
+        m=1,
+        base="base",
+        cands=["c1"],
+        run_once=lambda _p: ones,
+        make_timer=lambda p: lambda: 99.0 if p == "c1" else 100.0,
+        min_gain=0.05,
+        deadline=10.0,
+        strict_deadline=True,
+    )
+    assert res_fail_abba.status is SearchStatus.NO_WINNER
+    # 1 pre-base + 1 s1-val + 1 post-s1 + 1 s1-time + 1 pre-abba + 5 inside _abba_confirm_status = 10.
+    assert reads[0] == 10
+
+    val_reads = [0]
+
+    def _expire_on_second_read() -> float:
+        val_reads[0] += 1
+        return 0.0 if val_reads[0] == 1 else 10.0
+
+    monkeypatch.setattr(timing_mod.time, "monotonic", _expire_on_second_read)
+    res_val_exp = search_m_point(
+        label="dense",
+        m=1,
+        base="base",
+        cands=["c1"],
+        run_once=lambda _p: ones,
+        make_timer=lambda p: lambda: times[p],
+        min_gain=0.05,
+        deadline=10.0,
+        strict_deadline=True,
+    )
+    assert res_val_exp.status is SearchStatus.TIMED_OUT
+    # 1 pre-base (0.0) + 1 s1-val (10.0 -> break) + 1 strict post-s1 check (10.0) = 3.
+    assert val_reads[0] == 3
+
+    # 3c. Deadline expiring before Stage 2 while base is still best reports TIMED_OUT, not NO_WINNER.
+    now[0] = 0.0
+    monkeypatch.setattr(timing_mod.time, "monotonic", lambda: now[0])
+
+    def _expire_on_s1_time(p: str):
+        def _t() -> float:
+            if p == "c1":
+                now[0] = 10.0
+            return 100.0
+
+        return _t
+
+    res_s2_skip = search_m_point(
+        label="dense",
+        m=64,
+        base="base",
+        cands=["c1"],
+        run_once=lambda _p: ones,
+        make_timer=_expire_on_s1_time,
+        min_gain=0.05,
+        deadline=10.0,
+        stage2_cands=lambda p: [f"{p}_s2"],
+        strict_deadline=True,
+    )
+    assert res_s2_skip.status is SearchStatus.TIMED_OUT
+
+    # 4. Deadline hits inside ABBA (call 4) and right after ABBA final sample (call 6) -> TIMED_OUT.
+    monkeypatch.setattr(timing_mod.time, "monotonic", lambda: now[0])
+    for expire_at in (4, 6):
+        now[0] = 0.0
+        ticks = [0]
+
+        def _tick(p: str, _exp=expire_at, _ticks=ticks):
+            def _t() -> float:
+                _ticks[0] += 1
+                if _ticks[0] == _exp:
+                    now[0] = 10.0
+                return times[p]
+
+            return _t
+
+        r = search_m_point(
+            label="dense",
+            m=1,
+            base="base",
+            cands=["c1"],
+            run_once=lambda _p: ones,
+            make_timer=_tick,
+            min_gain=0.05,
+            deadline=10.0,
+            strict_deadline=True,
+        )
+        assert r.status is SearchStatus.TIMED_OUT and ticks[0] == expire_at
+
+
+def test_search_m_point_moe_deadlines_validation_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify non-strict MoE deadlines, custom check_candidate on valid outputs, and cleanup hooks."""
+    import ora_vllm.kernels.tune.quick.timing as timing_mod
+    from ora_vllm.kernels.tune.quick.search import SearchStatus, search_m_point
+
+    ones = torch.ones(4, 4)
+    times = {"base": 100.0, "c1": 80.0, "c2": 70.0}
+    now = [0.0]
+    monkeypatch.setattr(timing_mod.time, "monotonic", lambda: now[0])
+
+    # 1. Clock crosses deadline DURING the last candidate's coarse timing -> ABBA runs to completion.
+    moe_ticks: list[str] = []
+
+    def _moe_timer(p: str):
+        def _t() -> float:
+            moe_ticks.append(p)
+            if len(moe_ticks) == 2:
+                now[0] = 10.0
+            return times[p]
+
+        return _t
+
+    res_win = search_m_point(
+        label="moe",
+        m=1,
+        base="base",
+        cands=["c1"],
+        run_once=lambda _p: ones,
+        make_timer=_moe_timer,
+        min_gain=0.05,
+        deadline=10.0,
+        strict_deadline=False,
+    )
+    assert res_win.status is SearchStatus.WINNER and res_win.plan == "c1"
+    assert moe_ticks == ["base", "c1", "base", "c1", "c1", "base"]
+
+    # 2. Clock crosses deadline BEFORE second candidate's coarse timing -> TIMED_OUT with no ABBA.
+    now[0] = 0.0
+    moe_to_ticks: list[str] = []
+
+    def _moe_to_timer(p: str):
+        def _t() -> float:
+            moe_to_ticks.append(p)
+            if len(moe_to_ticks) == 2:
+                now[0] = 10.0
+            return times[p]
+
+        return _t
+
+    res_to = search_m_point(
+        label="moe",
+        m=1,
+        base="base",
+        cands=["c1", "c2"],
+        run_once=lambda _p: ones,
+        make_timer=_moe_to_timer,
+        min_gain=0.05,
+        deadline=10.0,
+        strict_deadline=False,
+    )
+    assert res_to.status is SearchStatus.TIMED_OUT and moe_to_ticks == ["base", "c1"]
+
+    # 3. Clock expires DURING final candidate validation (all rejected) -> NO_WINNER, not TIMED_OUT.
+    now[0] = 0.0
+    cleanups = [0]
+
+    def _run_expire_last(p: str) -> torch.Tensor:
+        if p == "raise":
+            raise RuntimeError("boom")
+        if p == "valid_but_rejected":
+            now[0] = 10.0
+        # Return numerically identical `ones` so ONLY check_candidate can reject it!
+        return ones
+
+    res_rej = search_m_point(
+        label="moe",
+        m=1,
+        base="base",
+        cands=["raise", "valid_but_rejected"],
+        run_once=_run_expire_last,
+        make_timer=lambda p: lambda: times.get(p, 50.0),
+        min_gain=0.05,
+        deadline=10.0,
+        check_candidate=lambda _p, _got, _ref: False,
+        cleanup_candidate=lambda: cleanups.__setitem__(0, cleanups[0] + 1),
+        strict_deadline=False,
+    )
+    assert res_rej.status is SearchStatus.NO_WINNER and cleanups[0] == 2
+
+
+def test_moe_pass_caller_policies_and_clone_before_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run real search_m_point through tune_moe_pass_cell to verify empty-cand, _base, winner, and sync order."""
+    from types import SimpleNamespace
+
+    import ora_vllm.kernels.tune.quick.moe_pass as moe_pass_mod
+    import ora_vllm.kernels.tune.quick.timing as timing_mod
+    from ora_vllm.kernels.arch import Arch
+    from ora_vllm.kernels.tune.quick.cells import MoePassTuneCell
+    from ora_vllm.kernels.tune.store import TuningStore, exact_moe_pass_key
+
+    sm120 = Arch(120, Arch.for_sm(120).heuristics, name="Fake SM120", num_sms=188)
+    pass_cell = MoePassTuneCell("gguf", "IQ2_XS", "IQ2_XS", 512, 512, 8, 2, activation="silu")
+    pass_key = exact_moe_pass_key("gguf", "IQ2_XS", "IQ2_XS", 512, 512, 8, 2, "silu", torch.bfloat16)
+    cpu_dev = torch.device("cpu")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Arch, "of", staticmethod(lambda _idx=0: sm120))
+        mp.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (16 * 1024**3, 24 * 1024**3))
+        mp.setattr(torch.cuda, "empty_cache", lambda: None)
+        mp.setattr(torch, "device", lambda *_a, **_kw: cpu_dev)
+        mp.setattr(moe_pass_mod, "_synthetic_moe_gguf_wire", lambda *_a, **_kw: (torch.zeros(1), None))
+        mp.setattr(moe_pass_mod.GgufExactMoeWorkspace, "allocate", staticmethod(lambda **_kw: object()))
+
+        # 1. Empty candidates -> writes NOTHING; merging into saved store preserves existing winner.
+        mp.setattr(moe_pass_mod, "GgufExactMoeExperts", lambda **_kw: SimpleNamespace(prewarm_tables=lambda: None))
+        mp.setattr(moe_pass_mod, "_moe_pass_candidates", lambda *_a, **_kw: [])
+        saved = TuningStore()
+        saved.put_exact_dense(120, pass_key, 16, {"engine": "p1_grouped", "kT": 8})
+        fresh = TuningStore()
+        moe_pass_mod.tune_moe_pass_cell(pass_cell, fresh, m_grid=(16,))
+        assert fresh.get_exact_dense(120, pass_key, 16) is None
+        saved.merge_from(fresh)
+        assert saved.get_exact_dense(120, pass_key, 16) == {"engine": "p1_grouped", "kT": 8}
+
+        # 2. Real search_m_point: clone happens BEFORE synchronize on base ref so an async ref copy
+        #    crossing the deadline during synchronize aborts before candidate validation (preserving
+        #    a saved winner instead of writing {"_base": True}).
+        now = [0.0]
+        trace: list[str] = []
+
+        class _SyncTrackedTensor(torch.Tensor):
+            def clone(self, *args, **kwargs):
+                trace.append("clone")
+                return super().clone(*args, **kwargs)
+
+        def _fake_sync(_dev=None):
+            trace.append("sync")
+            if trace == ["base", "clone", "sync"]:
+                now[0] = 10.0
+
+        class _FakeExperts:
+            def prewarm_tables(self):
+                pass
+
+            def __call__(self, x, ids, wts, *, outputs, workspace, schedule):
+                del x, ids, wts, workspace
+                if schedule == "cand_bad":
+                    trace.append("cand_bad")
+                    outputs.fill_(5.0)
+                    return outputs
+                trace.append("base")
+                outputs.fill_(1.0)
+                return outputs.as_subclass(_SyncTrackedTensor)
+
+        mp.setattr(timing_mod.time, "monotonic", lambda: now[0])
+        mp.setattr(torch.cuda, "synchronize", _fake_sync)
+        mp.setattr(moe_pass_mod, "GgufExactMoeExperts", lambda **_kw: _FakeExperts())
+        mp.setattr(moe_pass_mod, "plan_schedule", lambda **_kw: "base_sched")
+        mp.setattr(moe_pass_mod, "_moe_pass_candidates", lambda *_a, **_kw: [({"engine": "bad"}, "cand_bad")])
+        st_sync = TuningStore()
+        moe_pass_mod.tune_moe_pass_cell(pass_cell, st_sync, m_grid=(16,), deadline=10.0)
+        assert trace == ["base", "clone", "sync"]
+        assert st_sync.get_exact_dense(120, pass_key, 16) is None
+
+        # 3. Real search_m_point: winner persisted; rejected candidate writes {"_base": True}.
+        mp.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+        now[0] = 0.0
+
+        last_sched = ["base_sched"]
+
+        class _GoodExperts:
+            def prewarm_tables(self):
+                pass
+
+            def __call__(self, x, ids, wts, *, outputs, workspace, schedule):
+                del x, ids, wts, workspace
+                last_sched[0] = schedule
+                outputs.fill_(1.0 if schedule != "cand_bad" else 9.0)
+                return outputs
+
+        mp.setattr(moe_pass_mod, "GgufExactMoeExperts", lambda **_kw: _GoodExperts())
+        mp.setattr(moe_pass_mod, "_moe_pass_candidates", lambda *_a, **_kw: [({"engine": "fast"}, "cand_fast")])
+        sched_times = {"base_sched": 100.0, "cand_fast": 70.0}
+
+        def _fake_time(make_call, **_kw):
+            make_call(0)()
+            return sched_times[last_sched[0]]
+
+        mp.setattr(moe_pass_mod, "_time_graphed_l2_cold", _fake_time)
+        st_win = TuningStore()
+        w = moe_pass_mod.tune_moe_pass_cell(pass_cell, st_win, m_grid=(16,), min_gain=0.05)
+        assert st_win.get_exact_dense(120, pass_key, 16) == {"engine": "fast"}
+        assert w[16]["plan"] == {"engine": "fast"}
+
+        mp.setattr(moe_pass_mod, "_moe_pass_candidates", lambda *_a, **_kw: [({"engine": "bad"}, "cand_bad")])
+        st_nw = TuningStore()
+        moe_pass_mod.tune_moe_pass_cell(pass_cell, st_nw, m_grid=(16,), min_gain=0.05)
+        assert st_nw.get_exact_dense(120, pass_key, 16) == {"_base": True}
+
+        # 4. Non-strict deadline in moe_pass: expiring during the final candidate's coarse timing
+        #    still runs ABBA to completion and persists the winner.
+        now[0] = 0.0
+        pass_ticks = [0]
+
+        def _fake_time_expire_last(make_call, **_kw):
+            pass_ticks[0] += 1
+            make_call(0)()
+            if pass_ticks[0] == 2:
+                now[0] = 10.0
+            return sched_times[last_sched[0]]
+
+        mp.setattr(moe_pass_mod, "_moe_pass_candidates", lambda *_a, **_kw: [({"engine": "fast"}, "cand_fast")])
+        mp.setattr(moe_pass_mod, "_time_graphed_l2_cold", _fake_time_expire_last)
+        st_pass_nonstrict = TuningStore()
+        w_ns = moe_pass_mod.tune_moe_pass_cell(
+            pass_cell, st_pass_nonstrict, m_grid=(16,), min_gain=0.05, deadline=10.0
+        )
+        assert pass_ticks[0] == 6
+        assert st_pass_nonstrict.get_exact_dense(120, pass_key, 16) == {"engine": "fast"}
+        assert w_ns[16]["plan"] == {"engine": "fast"}
+
+        # 5. Per-M workspace is released immediately after search_m_point (even when all candidates
+        #    fail validation), before the next M point allocates its inputs and outputs.
+        import gc
+        import weakref
+
+        class _TrackableWs:
+            pass
+
+        ws_refs: list[weakref.ref[_TrackableWs]] = []
+        m1_released_before_m2_alloc = [False]
+
+        def _alloc_trackable(**_kw):
+            if ws_refs:
+                gc.collect()
+                m1_released_before_m2_alloc[0] = ws_refs[0]() is None
+            obj = _TrackableWs()
+            ws_refs.append(weakref.ref(obj))
+            return obj
+
+        mp.setattr(moe_pass_mod.GgufExactMoeWorkspace, "allocate", staticmethod(_alloc_trackable))
+        mp.setattr(moe_pass_mod, "_moe_pass_candidates", lambda *_a, **_kw: [({"engine": "bad"}, "cand_bad")])
+        st_ws = TuningStore()
+        moe_pass_mod.tune_moe_pass_cell(pass_cell, st_ws, m_grid=(16, 32), min_gain=0.05)
+        assert len(ws_refs) == 2
+        assert m1_released_before_m2_alloc[0], "Previous M-point workspace leaked into next M allocation"
+
+
+def test_moe_decode_and_dense_caller_policies_end_to_end(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run real search_m_point through tune_moe_decode_cell (GGUF & EXL3) and tune_cell."""
+    from types import SimpleNamespace
+
+    import ora_vllm.kernels.tune.quick.dense as dense_mod
+    import ora_vllm.kernels.tune.quick.moe_decode as moe_dec_mod
+    import ora_vllm.kernels.tune.quick.timing as timing_mod
+    from ora_vllm.kernels.arch import Arch
+    from ora_vllm.kernels.exact_wire.dense import DenseExactWirePlan
+    from ora_vllm.kernels.tune.quick.cells import MoeDecodeTuneCell, TuneCell
+    from ora_vllm.kernels.tune.store import (
+        TuningStore,
+        exact_dense_key,
+        exact_moe_exl3_key,
+        exact_moe_gguf_key,
+    )
+
+    sm120 = Arch(120, Arch.for_sm(120).heuristics, name="Fake SM120", num_sms=188)
+    cpu_dev = torch.device("cpu")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Arch, "of", staticmethod(lambda _idx=0: sm120))
+        mp.setattr(torch.cuda, "get_device_properties", lambda _idx=0: SimpleNamespace(L2_cache_size=64 * 1024 * 1024))
+        mp.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (16 * 1024**3, 24 * 1024**3))
+        mp.setattr(torch.cuda, "synchronize", lambda _dev=None: None)
+        mp.setattr(torch, "device", lambda *_a, **_kw: cpu_dev)
+        mp.setattr(moe_dec_mod, "_synthetic_moe_gguf_wire", lambda *_a, **_kw: (torch.zeros(1), None))
+        mp.setattr(moe_dec_mod, "_synthetic_moe_exl3_wire", lambda *_a, **_kw: (torch.zeros(1), torch.zeros(1), torch.zeros(1)))
+
+        # 1. GGUF bucketed MoE decode: subtle dirty unowned row (< MMA_TOL) & dirty split counter
+        #    are rejected (never timed) AND cleaned up, while clean faster candidate wins even if
+        #    deadline crosses during its coarse timing!
+        gguf_bkt = MoeDecodeTuneCell(
+            "gguf", "IQ2_XS", 512, 512, 2, act_kind=0, fuse_finalize=False,
+            e_local=4, num_experts=16, is_bucketed=True,
+        )
+        gguf_bkt_key = exact_moe_gguf_key("IQ2_XS", 512, 512, 2, 0, False, e_local=4, num_experts=16)
+        cand_dirty_row = (0, 128, 8, 2, 0)
+        cand_dirty_cnt = (0, 128, 8, 3, 0)
+        cand_good = (0, 128, 8, 4, 0)
+        observed_counters: list[int] = []
+        in_timing = [False]
+        timed_bkt_splits: list[int] = []
+
+        def _fake_launch_p1(x, wire, ds, ids, aux, y, sp, sc, **kw):
+            del x, wire, ds, ids, aux, sp
+            sk = kw["split_k"]
+            if in_timing[0]:
+                timed_bkt_splits.append(sk)
+                return
+            if sc is not None:
+                observed_counters.append(int(sc.abs().sum().item()))
+            if kw["mode"] == 2:
+                # Base writes only owned rows (row 0 in bucketed M=1, topk=2, e_local=4/16 -> 1 hit, 1 unowned).
+                y[0].fill_(1.0)
+            elif sk == 2:
+                # Unowned row error 0.005 < MMA_TOL (0.015), so ONLY the unowned-row guard catches it.
+                y[0].fill_(1.0)
+                y[1].fill_(0.005)
+            elif sk == 3:
+                y[0].fill_(1.0)
+                if sc is not None:
+                    sc.fill_(1)  # Leaves nonzero counter!
+            elif sk == 4:
+                y[0].fill_(1.0)
+
+        now = [0.0]
+        time_calls = [0]
+
+        def _fake_dec_time(make_call, **_kw):
+            time_calls[0] += 1
+            in_timing[0] = True
+            try:
+                make_call(0)()
+            finally:
+                in_timing[0] = False
+            if time_calls[0] == 2:
+                # Expire deadline during final candidate's coarse timing -> strict_deadline=False runs ABBA!
+                now[0] = 10.0
+            # Call 1 (base coarse), 3/6 (ABBA base) = 100.0; Call 2 (cand coarse), 4/5 (ABBA cand) = 70.0.
+            return 100.0 if time_calls[0] in (1, 3, 6) else 70.0
+
+        mp.setattr(timing_mod.time, "monotonic", lambda: now[0])
+        mp.setattr(moe_dec_mod, "launch_p1_decode", _fake_launch_p1)
+        mp.setattr(moe_dec_mod, "_moe_gguf_decode_candidates", lambda *_a, **_kw: [cand_dirty_row, cand_dirty_cnt, cand_good])
+        mp.setattr(moe_dec_mod, "_time_graphed_l2_cold", _fake_dec_time)
+        st_bkt = TuningStore()
+        w_bkt = moe_dec_mod.tune_moe_decode_cell(gguf_bkt, st_bkt, m_grid=(1,), min_gain=0.05, deadline=10.0)
+        assert observed_counters == [0, 0, 0], f"Counter was not zeroed between candidates: {observed_counters}"
+        assert 2 not in timed_bkt_splits and 3 not in timed_bkt_splits
+        assert 4 in timed_bkt_splits
+        assert st_bkt.get_exact_dense(120, gguf_bkt_key, 1) == {
+            "mode": 0, "tile_n": 128, "kT": 8, "split_k": 4, "copies": 0,
+        }
+        assert w_bkt[1]["plan"]["split_k"] == 4
+
+        # 1b. GGUF fused finalize: dirty rb_done counter is rejected (never timed) & zeroed before next cand.
+        gguf_fused = MoeDecodeTuneCell("gguf", "IQ2_XS", 512, 512, 2, act_kind=1, fuse_finalize=True)
+        gguf_fused_key = exact_moe_gguf_key("IQ2_XS", 512, 512, 2, 1, True)
+        cand_dirty_rb = (0, 128, 8, 2, 0)
+        cand_clean_rb = (0, 128, 8, 4, 0)
+        observed_rb: list[int] = []
+        timed_rb_splits: list[int] = []
+
+        def _fake_launch_p1_fused(x, wire, ds, ids, aux, y, sp, sc, **kw):
+            del x, wire, ds, ids, aux, y, sp, sc
+            sk = kw["split_k"]
+            rb = kw["rb_done"]
+            out = kw["out"]
+            if in_timing[0]:
+                timed_rb_splits.append(sk)
+                return
+            observed_rb.append(int(rb.abs().sum().item()))
+            out.fill_(1.0)
+            if kw["mode"] != 2 and sk == 2:
+                rb.fill_(1)  # Leaves nonzero rb_done counter!
+
+        now[0] = 0.0
+        time_calls[0] = 0
+        mp.setattr(moe_dec_mod, "launch_p1_decode", _fake_launch_p1_fused)
+        mp.setattr(moe_dec_mod, "_moe_gguf_decode_candidates", lambda *_a, **_kw: [cand_dirty_rb, cand_clean_rb])
+        st_fused = TuningStore()
+        w_fused = moe_dec_mod.tune_moe_decode_cell(gguf_fused, st_fused, m_grid=(1,), min_gain=0.05)
+        assert observed_rb == [0, 0, 0], f"rb_done was not zeroed between candidates: {observed_rb}"
+        assert 2 not in timed_rb_splits and 4 in timed_rb_splits
+        assert st_fused.get_exact_dense(120, gguf_fused_key, 1)["split_k"] == 4
+        assert w_fused[1]["plan"]["split_k"] == 4
+
+        # 2. EXL3 MoE decode: empty -> {"_base": True}; distinct bad split_k counter rejection
+        #    (never timed, cleaned up) -> {"_base": True}; distinct winner + strict_deadline=False.
+        exl3_dec = MoeDecodeTuneCell("exl3", "K2:mul1", 512, 512, 2, act_kind=0, fuse_finalize=False)
+        exl3_key = exact_moe_exl3_key("K2:mul1", 512, 512, 2, torch.bfloat16, False, False, act_kind=0)
+        mp.setattr(moe_dec_mod, "_moe_exl3_decode_candidates", lambda *_a, **_kw: [])
+        st_ex_empty = TuningStore()
+        moe_dec_mod.tune_moe_decode_cell(exl3_dec, st_ex_empty, m_grid=(1,))
+        assert st_ex_empty.get_exact_dense(120, exl3_key, 1) == {"_base": True}
+
+        exl3_base_seen: list[int] = []
+        exl3_timed_splits: list[int] = []
+        exl3_obs_sc: list[int] = []
+
+        def _fake_launch_exl3_rej(x, wire, su, sv, ids, aux, y, sp, sc, **kw):
+            del x, wire, su, sv, ids, aux, sp
+            sk = kw["split_k"]
+            if in_timing[0]:
+                exl3_timed_splits.append(sk)
+                return
+            if not exl3_base_seen:
+                exl3_base_seen.append(sk)
+            if sc is not None:
+                exl3_obs_sc.append(int(sc.abs().sum().item()))
+            y.fill_(1.0)
+            if sk == 4 and sc is not None:
+                sc.fill_(3)
+
+        now[0] = 0.0
+        time_calls[0] = 0
+        mp.setattr(moe_dec_mod, "launch_exl3_decode", _fake_launch_exl3_rej)
+        mp.setattr(moe_dec_mod, "_moe_exl3_decode_candidates", lambda *_a, **_kw: [4])
+        st_ex_rej = TuningStore()
+        moe_dec_mod.tune_moe_decode_cell(exl3_dec, st_ex_rej, m_grid=(1,), min_gain=0.05)
+        assert exl3_base_seen and exl3_base_seen[0] != 4
+        assert exl3_timed_splits == [], f"Rejected EXL3 candidate reached timing: {exl3_timed_splits}"
+        assert st_ex_rej.get_exact_dense(120, exl3_key, 1) == {"_base": True}
+
+        # EXL3 decode winner (distinct from base_sk) + cleanup after dirty sk=3 + strict_deadline=False.
+        exl3_obs_sc.clear()
+        exl3_timed_splits.clear()
+
+        def _fake_launch_exl3_win(x, wire, su, sv, ids, aux, y, sp, sc, **kw):
+            del x, wire, su, sv, ids, aux, sp
+            sk = kw["split_k"]
+            if in_timing[0]:
+                exl3_timed_splits.append(sk)
+                return
+            if sc is not None:
+                exl3_obs_sc.append(int(sc.abs().sum().item()))
+            y.fill_(1.0)
+            if sk == 3 and sc is not None:
+                sc.fill_(2)
+
+        now[0] = 0.0
+        time_calls[0] = 0
+        mp.setattr(moe_dec_mod, "launch_exl3_decode", _fake_launch_exl3_win)
+        mp.setattr(moe_dec_mod, "_moe_exl3_decode_candidates", lambda *_a, **_kw: [3, 4])
+        st_ex_win = TuningStore()
+        w_ex_win = moe_dec_mod.tune_moe_decode_cell(
+            exl3_dec, st_ex_win, m_grid=(1,), min_gain=0.05, deadline=10.0
+        )
+        assert len(exl3_obs_sc) >= 2 and all(v == 0 for v in exl3_obs_sc)
+        assert 3 not in exl3_timed_splits and 4 in exl3_timed_splits
+        assert time_calls[0] == 6
+        assert st_ex_win.get_exact_dense(120, exl3_key, 1) == {"split_k": 4}
+        assert w_ex_win[1]["plan"] == {"split_k": 4}
+
+        # 2b. Decode timeout during validation writes NOTHING to store (GGUF and EXL3),
+        #     so merge_from cannot overwrite a saved winner with {"_base": True}.
+        mp.setattr(moe_dec_mod, "launch_p1_decode", _fake_launch_p1)
+        mp.setattr(moe_dec_mod, "_moe_gguf_decode_candidates", lambda *_a, **_kw: [cand_good])
+        for fam, cell_to, key_to in (
+            ("gguf", gguf_bkt, gguf_bkt_key),
+            ("exl3", exl3_dec, exl3_key),
+        ):
+            ticks_to = [0]
+
+            def _expire_on_val(_ticks=ticks_to) -> float:
+                _ticks[0] += 1
+                # Call 1 is loop-entry check (pass); Call 2 is first validation candidate (expire).
+                return 0.0 if _ticks[0] == 1 else 10.0
+
+            mp.setattr(timing_mod.time, "monotonic", _expire_on_val)
+            st_to = TuningStore()
+            moe_dec_mod.tune_moe_decode_cell(cell_to, st_to, m_grid=(1,), deadline=10.0)
+            assert st_to.get_exact_dense(120, key_to, 1) is None, f"{fam} decode timeout wrote to store"
+        mp.setattr(timing_mod.time, "monotonic", lambda: 0.0)
+
+        # 3. Dense tune_cell: winner persisted, NO_WINNER never writes {"_base": True}.
+        dense_cell = TuneCell("gguf", "IQ2_XS", 512, 512)
+        dense_key = exact_dense_key("IQ2_XS", 512, 512)
+        cand_plan = DenseExactWirePlan("decode", 0, 128, 8, 2, 0)
+        mp.setattr(dense_mod, "_synthetic_gguf_wire", lambda *_a, **_kw: (torch.zeros(1), None))
+        mp.setattr(dense_mod, "_gguf_candidates", lambda *_a, **_kw: [cand_plan])
+        mp.setattr(dense_mod, "launch_dense_exact_wire", lambda x, *a, **kw: torch.ones((x.shape[0], 512), dtype=x.dtype))
+        d_calls = [0]
+
+        def _fake_dense_time(_make_call, **_kw):
+            d_calls[0] += 1
+            return 100.0 if d_calls[0] in (1, 3, 6) else 70.0
+
+        mp.setattr(dense_mod, "_time_graphed_l2_cold", _fake_dense_time)
+        st_dw = TuningStore()
+        w_dw = dense_mod.tune_cell(dense_cell, st_dw, m_grid=(1,), min_gain=0.05)
+        assert st_dw.get_exact_dense(120, dense_key, 1)["split_k"] == 2
+        assert w_dw[1]["plan"] == st_dw.get_exact_dense(120, dense_key, 1)
+
+        mp.setattr(dense_mod, "_time_graphed_l2_cold", lambda *_a, **_kw: 100.0)
+        st_dnw = TuningStore()
+        dense_mod.tune_cell(dense_cell, st_dnw, m_grid=(1,), min_gain=0.05)
+        assert st_dnw.get_exact_dense(120, dense_key, 1) is None

@@ -19,6 +19,7 @@ from ora_vllm.kernels.tune.quick.cells import (
 from ora_vllm.kernels.tune.quick.dense import tune_cell
 from ora_vllm.kernels.tune.quick.moe_decode import tune_moe_decode_cell
 from ora_vllm.kernels.tune.quick.moe_pass import tune_moe_pass_cell
+from ora_vllm.kernels.tune.quick.timing import _deadline_expired
 from ora_vllm.kernels.tune.store import TuningStore, default_user_cache_path
 
 logger = logging.getLogger("ora_vllm.tune.quick")
@@ -37,7 +38,7 @@ def quick_tune_cells(
     deadline = time.monotonic() + float(budget_s) if budget_s > 0 else None
     report: dict[str, Any] = {}
     for cell in cells:
-        if deadline is not None and time.monotonic() >= deadline:
+        if _deadline_expired(deadline):
             break
         if isinstance(cell, MoeDecodeTuneCell):
             w = tune_moe_decode_cell(

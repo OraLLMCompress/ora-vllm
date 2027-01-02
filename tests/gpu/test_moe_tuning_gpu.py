@@ -86,3 +86,109 @@ def test_moe_quick_tune_decode_and_pass_gpu() -> None:
             assert _rel_l2(ym, ref_m) < 0.015
     finally:
         reset_store()
+
+
+def test_dense_and_exl3_quick_tune_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise real GPU tune_cell (dense GGUF & EXL3) plus EXL3 MoE decode & pass tuning."""
+    import ora_vllm.kernels.tune.quick.dense as dense_mod
+    import ora_vllm.kernels.tune.quick.moe_decode as moe_dec_mod
+    import ora_vllm.kernels.tune.quick.moe_pass as moe_pass_mod
+    from ora_vllm.kernels.tune.quick import (
+        MoeDecodeTuneCell,
+        MoePassTuneCell,
+        TuneCell,
+        tune_cell,
+        tune_moe_decode_cell,
+        tune_moe_pass_cell,
+    )
+    from ora_vllm.kernels.tune.quick.timing import _time_graphed_l2_cold
+    from ora_vllm.kernels.tune.store import (
+        TuningStore,
+        exact_dense_key,
+        exact_exl3_key,
+        exact_moe_exl3_key,
+        exact_moe_pass_key,
+    )
+
+    timed_counts = {"dense": 0, "moe_dec": 0, "moe_pass": 0}
+
+    def _spy(bucket: str):
+        def _wrapped(*args, **kwargs):
+            timed_counts[bucket] += 1
+            return _time_graphed_l2_cold(*args, **kwargs)
+
+        return _wrapped
+
+    monkeypatch.setattr(dense_mod, "_time_graphed_l2_cold", _spy("dense"))
+    monkeypatch.setattr(moe_dec_mod, "_time_graphed_l2_cold", _spy("moe_dec"))
+    monkeypatch.setattr(moe_pass_mod, "_time_graphed_l2_cold", _spy("moe_pass"))
+
+    store = TuningStore()
+    sm_v = int(torch.cuda.get_device_capability()[0] * 10 + torch.cuda.get_device_capability()[1])
+
+    # Dense GGUF & EXL3 quick tuning: check each M independently so M=16 cannot mask M=1 rejection.
+    w_dense_gguf: dict[int, dict] = {}
+    for m_pt in (1, 16):
+        before = timed_counts["dense"]
+        w_dense_gguf.update(
+            tune_cell(
+                TuneCell("gguf", "Q1_0", 512, 512),
+                store,
+                m_grid=(m_pt,),
+                max_candidates=3,
+                min_gain=0.0,
+            )
+        )
+        assert timed_counts["dense"] - before >= 2, (
+            f"Expected base + valid candidate timed for dense GGUF M={m_pt}"
+        )
+
+    w_dense_exl3: dict[int, dict] = {}
+    for m_pt in (1, 16):
+        before = timed_counts["dense"]
+        w_dense_exl3.update(
+            tune_cell(
+                TuneCell("exl3", "K2:mul1", 512, 512),
+                store,
+                m_grid=(m_pt,),
+                max_candidates=3,
+                min_gain=0.0,
+            )
+        )
+        assert timed_counts["dense"] - before >= 2, (
+            f"Expected base + valid candidate timed for dense EXL3 M={m_pt}"
+        )
+    for m_w, info in w_dense_gguf.items():
+        assert store.get_exact_dense(sm_v, exact_dense_key("Q1_0", 512, 512), m_w) == info["plan"]
+    for m_w, info in w_dense_exl3.items():
+        assert store.get_exact_dense(sm_v, exact_exl3_key("K2:mul1", 512, 512, torch.bfloat16), m_w) == info["plan"]
+    for rows in store.to_dict()["entries"].get(str(sm_v), {}).values():
+        for _m, knobs in rows:
+            assert knobs != {"_base": True}, f"Dense tuning must never persist _base: {knobs}"
+
+    # EXL3 MoE decode & pass quick tuning (candidates pass validation & reach timing; store matches winners).
+    w_ex_dec = tune_moe_decode_cell(
+        MoeDecodeTuneCell("exl3", "K2:mul1", 512, 512, 2, act_kind=1, fuse_finalize=True),
+        store,
+        m_grid=(1,),
+        max_candidates=3,
+        min_gain=0.0,
+    )
+    w_ex_pass = tune_moe_pass_cell(
+        MoePassTuneCell("exl3", "K2:mul1", "K2:mul1", 512, 512, 8, 2),
+        store,
+        m_grid=(16,),
+        max_candidates=3,
+        min_gain=0.0,
+    )
+    assert timed_counts["moe_dec"] >= 2, f"Expected valid EXL3 MoE decode candidates timed, got {timed_counts['moe_dec']}"
+    assert timed_counts["moe_pass"] >= 2, f"Expected valid EXL3 MoE pass candidates timed, got {timed_counts['moe_pass']}"
+    k_ex_dec = exact_moe_exl3_key("K2:mul1", 512, 512, 2, torch.bfloat16, True, True, act_kind=1)
+    k_ex_pass = exact_moe_pass_key("exl3", "K2:mul1", "K2:mul1", 512, 512, 8, 2, "silu", torch.bfloat16)
+    dec_row = store.get_exact_dense(sm_v, k_ex_dec, 1)
+    pass_row = store.get_exact_dense(sm_v, k_ex_pass, 16)
+    assert dec_row is not None and pass_row is not None
+    if 1 in w_ex_dec:
+        assert dec_row == w_ex_dec[1]["plan"]
+    if 16 in w_ex_pass:
+        assert pass_row == w_ex_pass[16]["plan"]
