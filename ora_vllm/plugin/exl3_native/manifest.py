@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import json
 import logging
 import math
 import re
@@ -19,10 +18,7 @@ from vllm.transformers_utils.config import get_safetensors_params_metadata
 from ora_vllm.kernels.formats.exl3 import CHUNK_K, ROWS, SUPPORTED_K2S, TILE
 from ora_vllm.kernels.formats.schemas import Exl3CheckpointSpec
 from ora_vllm.plugin.recipe import MOE_W2_PROJS, MOE_W13_PROJS, ExactWireExl3Spec
-from ora_vllm.plugin.safetensors_io import (
-    _checked_base_shard_path,
-    _read_safetensors_header,
-)
+from ora_vllm.plugin.safetensors_io import read_local_safetensors_metadata_strict
 
 logger = logging.getLogger("ora_vllm.exl3_native")
 
@@ -31,7 +27,6 @@ EXL3_MARKER_VALUES: dict[str, int] = {
     "mcg": 0xCBAC1FED,
 }
 
-_MAX_INDEX_JSON_BYTES = 100 * 1024 * 1024  # 100 MiB safety bound for shard index JSON
 _INT16_DTYPES = frozenset({"I16"})
 _FP16_DTYPES = frozenset({"F16"})
 _MARKER_INT_DTYPES = frozenset({"I8", "U8", "I16", "U16", "I32", "U32", "I64", "U64"})
@@ -128,86 +123,6 @@ def _active_load_format() -> str:
     lc = getattr(vcfg, "load_config", None) if vcfg is not None else None
     raw = getattr(lc, "load_format", None)
     return str(raw).strip().lower() if raw else "auto"
-
-
-def _read_local_safetensors_metadata_strict(
-    model_path: Path, *, load_format: str | None = None
-) -> dict[str, dict[str, Any]]:
-    """Read local safetensors headers with bounded header reads, shard-scope checks,
-    stock vLLM ``consolidated*.safetensors`` precedence, and duplicate-key rejection."""
-    if model_path.is_file():
-        if model_path.suffix != ".safetensors":
-            raise ValueError(f"Expected a .safetensors file or checkpoint directory, got {model_path}")
-        _, raw, _ = _read_safetensors_header(model_path)
-        return {k: v for k, v in raw.items() if k != "__metadata__" and isinstance(v, dict)}
-
-    if not model_path.is_dir():
-        raise ValueError(f"Checkpoint path does not exist: {model_path}")
-
-    eff_format = (load_format or _active_load_format()).strip().lower()
-    consolidated_candidates = sorted(model_path.glob("consolidated*.safetensors"))
-    use_mistral = eff_format == "mistral" or (eff_format == "auto" and bool(consolidated_candidates))
-
-    if use_mistral:
-        index_name = "consolidated.safetensors.index.json"
-        glob_pat = "consolidated*.safetensors"
-    else:
-        index_name = "model.safetensors.index.json"
-        glob_pat = "*.safetensors"
-
-    index_file = _checked_base_shard_path(model_path, index_name)
-    expected_keys_by_shard: dict[Path, set[str]] | None = None
-    if index_file.is_file():
-        idx_size = index_file.stat().st_size
-        if idx_size <= 0 or idx_size > _MAX_INDEX_JSON_BYTES:
-            raise ValueError(f"{index_file}: invalid index file size {idx_size}")
-        idx = json.loads(index_file.read_text(encoding="utf-8"))
-        wmap = idx.get("weight_map") if isinstance(idx, dict) else None
-        if not isinstance(wmap, dict) or not wmap:
-            raise ValueError(f"{index_file}: invalid or empty weight_map")
-        expected_keys_by_shard = {}
-        shard_paths_set: set[Path] = set()
-        for tname, rel in wmap.items():
-            if not isinstance(tname, str) or not isinstance(rel, str):
-                raise ValueError(f"{index_file}: malformed weight_map entry {tname!r}: {rel!r}")
-            sp = _checked_base_shard_path(model_path, rel)
-            if not sp.is_file():
-                raise ValueError(
-                    f"{index_file}: referenced shard {rel!r} is missing from {model_path}"
-                )
-            shard_paths_set.add(sp)
-            expected_keys_by_shard.setdefault(sp, set()).add(tname)
-        shard_paths = sorted(shard_paths_set)
-    else:
-        raw_shards = sorted(model_path.glob(glob_pat))
-        shard_paths = [_checked_base_shard_path(model_path, p.name) for p in raw_shards]
-        shard_paths = [p for p in shard_paths if p.is_file()]
-        if not shard_paths:
-            raise ValueError(f"No {glob_pat!r} files found in {model_path}")
-
-    merged: dict[str, dict[str, Any]] = {}
-    seen_in: dict[str, str] = {}
-    for sp in shard_paths:
-        _, raw, _ = _read_safetensors_header(sp)
-        shard_keys: set[str] = set()
-        for k, v in raw.items():
-            if k == "__metadata__" or not isinstance(v, dict):
-                continue
-            if k in seen_in:
-                raise ValueError(
-                    f"Duplicate safetensors key {k!r} found in both {seen_in[k]} and {sp.name}"
-                )
-            seen_in[k] = sp.name
-            merged[k] = v
-            shard_keys.add(k)
-        if expected_keys_by_shard is not None:
-            missing_in_shard = sorted(expected_keys_by_shard[sp] - shard_keys)
-            if missing_in_shard:
-                raise ValueError(
-                    f"{sp.name}: missing {len(missing_in_shard)} keys declared in "
-                    f"{index_name} (first: {missing_in_shard[:4]})"
-                )
-    return merged
 
 
 @dataclasses.dataclass(frozen=True)
@@ -389,7 +304,9 @@ class NativeExl3Manifest:
     ) -> "NativeExl3Manifest":
         model_path = Path(model_name)
         if model_path.exists():
-            meta = _read_local_safetensors_metadata_strict(model_path, load_format=load_format)
+            meta = read_local_safetensors_metadata_strict(
+                model_path, load_format=load_format or _active_load_format()
+            )
         else:
             meta = get_safetensors_params_metadata(model_name, revision=revision)
         if not meta:

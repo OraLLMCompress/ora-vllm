@@ -20,6 +20,7 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    StackedColumnParallelLinear,
 )
 from vllm.model_executor.utils import set_weight_attrs
 
@@ -617,6 +618,17 @@ class OraLinearMethod(LinearMethodBase):
                 for sid in seg.shard_ids
                 if (seg.slot, pname, sid) not in self._loaded_shards
             ]
+            if isinstance(layer, StackedColumnParallelLinear) and hasattr(
+                layer, "loaded_shard_ids"
+            ):
+                bias = getattr(layer, "bias", None)
+                if (
+                    isinstance(bias, torch.Tensor)
+                    and bias.numel() > 0
+                    and "bias" not in layer.loaded_shard_ids
+                ):
+                    missing.append("bias")
+                missing.extend(layer.pop_missing_shards())
             if missing:
                 raise ValueError(
                     f"{self.prefix}: missing {len(missing)} required dense tensors before packing "

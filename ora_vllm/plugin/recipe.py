@@ -30,9 +30,44 @@ BLOCK_QUANT_KEYS = ("block_format", "q_type_label", "q_type", "gguf_type", "quan
 NON_CODEC_TAGS = frozenset(
     {"GGML", "GGUF", "PACKED", "PACK-QUANTIZED", "BLOCK_QUANT", "MIXED_PRECISION"}
 )
-VISION_SUBSTRINGS = ("vision_tower", "vision_model", "vit_large_projector")
+VISION_ENCODER_PARTS = frozenset(
+    {"vision_tower", "vision_model", "vision_encoder", "visual", "vision"}
+)
+VISION_CONNECTOR_PARTS = frozenset(
+    {
+        "vision_adapter",
+        "vision_projection",
+        "vit_large_projector",
+        "multi_modal_projector",
+        "mm_projector",
+        "vision_language_projection",
+        "merger",
+        "deepstack_merger_list",
+        "projector",
+        "connector",
+    }
+)
+VISION_MODULE_PARTS = VISION_ENCODER_PARTS | VISION_CONNECTOR_PARTS
 MOE_W13_PROJS = ("gate_up_proj", "w13", "gate_proj", "up_proj", "w1", "w3")
 MOE_W2_PROJS = ("down_proj", "w2")
+
+
+def is_vision_prefix(prefix: str) -> bool:
+    """True when any dot-separated component of ``prefix`` belongs to a vision stack."""
+    return any(part in VISION_MODULE_PARTS for part in prefix.split("."))
+
+
+def has_vision_encoder_weights(tensor_names: Any) -> bool:
+    """True when ``tensor_names`` includes at least one non-connector vision encoder tensor."""
+    for name in tensor_names:
+        if name == "__metadata__" or not isinstance(name, str):
+            continue
+        parts = name.split(".")
+        if any(part in VISION_CONNECTOR_PARTS for part in parts):
+            continue
+        if any(part in VISION_ENCODER_PARTS for part in parts):
+            return True
+    return False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -130,7 +165,7 @@ def _rename_map_fn(mapper: Any) -> Any:
 
 
 def map_prefix_with_mapper(prefix: str, mapper: Any) -> str | None:
-    """Forward-map one module prefix through a vLLM ``WeightsMapper`` (including regex rules)."""
+    """Forward-map one module prefix through a vLLM quantization rename ``WeightsMapper``."""
     map_fn = _rename_map_fn(mapper)
     if not callable(map_fn):
         return prefix
@@ -258,9 +293,36 @@ def prefix_variants(prefix: str, hf_to_vllm_mapper: Any | None = None) -> list[s
             if base.startswith("language_model.model."):
                 _add(base[len("language_model.model.") :])
 
-    def _literal_regex_source(pat: str) -> tuple[bool, str] | None:
+    def _literal_regex_source(pat: Any) -> tuple[bool, bool, str] | None:
+        if not isinstance(pat, str):
+            flags = getattr(pat, "flags", None)
+            mod = type(pat).__module__
+            if mod == "re":
+                allowed_flags = (0, int(re.UNICODE))
+            elif mod in ("_regex", "regex") or mod.startswith("regex."):
+                try:
+                    import regex as _regex_mod
+
+                    v0 = int(getattr(_regex_mod, "VERSION0", 0))
+                    u = int(getattr(_regex_mod, "UNICODE", 0))
+                    allowed_flags = (0, u, v0, v0 | u)
+                except ImportError:
+                    return None
+            else:
+                return None
+            if not isinstance(flags, int) or flags not in allowed_flags:
+                return None
+            pat = getattr(pat, "pattern", None)
+            if not isinstance(pat, str):
+                return None
         anchored = pat.startswith("^")
         body = pat[1:] if anchored else pat
+        boundary = False
+        for suffix in (r"(?=\.|$)", r"(?=$|\.)"):
+            if body.endswith(suffix):
+                body = body[: -len(suffix)]
+                boundary = True
+                break
         if body.endswith("$"):
             return None
         chars: list[str] = []
@@ -271,7 +333,7 @@ def prefix_variants(prefix: str, hf_to_vllm_mapper: Any | None = None) -> list[s
                 if i + 1 >= len(body):
                     return None
                 nxt = body[i + 1]
-                if nxt in "dDsSwWbB0123456789g":
+                if nxt.isalnum():
                     return None
                 chars.append(nxt)
                 i += 2
@@ -280,40 +342,70 @@ def prefix_variants(prefix: str, hf_to_vllm_mapper: Any | None = None) -> list[s
             else:
                 chars.append(ch)
                 i += 1
-        return anchored, "".join(chars)
+        return anchored, boundary, "".join(chars)
 
     _add(prefix)
     _expand_wrapper_aliases()
-    # Invert ordered mappers from last applied back to checkpoint space.
+    # Invert ordered mappers from last applied back to checkpoint space (reversing
+    # WeightsMapper._map_name_with_shard order: suffix -> prefix -> substr -> regex).
+    # Probe `f"{c}."` so trailing-dot rules and component-boundary lookaheads invert cleanly.
     for mapper in reversed(normalize_mappers(hf_to_vllm_mapper)):
-        for orig, new in getattr(mapper, "orig_to_new_prefix", {}).items():
-            if new:
-                for c in list(cands):
-                    if c.startswith(new):
-                        _add(orig + c[len(new) :])
-        for orig, new in getattr(mapper, "orig_to_new_substr", {}).items():
-            if new:
-                for c in list(cands):
-                    if new in c:
-                        _add(c.replace(new, orig))
-        for orig, new in getattr(mapper, "orig_to_new_suffix", {}).items():
-            if new:
-                for c in list(cands):
-                    if c.endswith(new):
-                        _add(c[: -len(new)] + orig)
-        for orig_rx, new in getattr(mapper, "orig_to_new_regex", {}).items():
+        for orig, new in reversed(list(getattr(mapper, "orig_to_new_suffix", {}).items())):
+            if not new:
+                continue
+            for c in list(cands):
+                if c.endswith(new):
+                    _add(c[: -len(new)] + orig)
+                probe_w = f"{c}.weight"
+                if probe_w.endswith(new):
+                    inv_w = probe_w[: -len(new)] + orig
+                    if inv_w.endswith(".weight"):
+                        _add(inv_w[: -len(".weight")])
+        for orig, new in reversed(list(getattr(mapper, "orig_to_new_prefix", {}).items())):
+            if not new:
+                continue
+            for c in list(cands):
+                probe = f"{c}."
+                if probe.startswith(new):
+                    _add((orig + probe[len(new) :]).removesuffix("."))
+        for orig, new in reversed(list(getattr(mapper, "orig_to_new_substr", {}).items())):
+            if not new:
+                continue
+            for c in list(cands):
+                probe = f"{c}."
+                pos = probe.find(new)
+                while pos != -1:
+                    inv = probe[:pos] + orig + probe[pos + len(new) :]
+                    if inv.replace(orig, new, 1) == probe:
+                        _add(inv.removesuffix("."))
+                    pos = probe.find(new, pos + 1)
+        for orig_rx, new in reversed(list(getattr(mapper, "orig_to_new_regex", {}).items())):
             if not new or re.search(r"\\(?:\d|g<)", new):
                 continue
             lit = _literal_regex_source(orig_rx)
             if lit is None:
                 continue
-            anchored, orig_lit = lit
+            anchored, boundary, orig_lit = lit
+            if boundary:
+                inv_rx = re.compile((r"\A" if anchored else "") + re.escape(new) + r"(?=\.|$)")
+                for c in list(cands):
+                    inv, count = inv_rx.subn(lambda _m, rep=orig_lit: rep, c)
+                    if count:
+                        _add(inv)
+                continue
             for c in list(cands):
+                probe = f"{c}."
                 if anchored:
-                    if c.startswith(new):
-                        _add(orig_lit + c[len(new) :])
-                elif new in c:
-                    _add(c.replace(new, orig_lit, 1))
+                    if probe.startswith(new):
+                        _add((orig_lit + probe[len(new) :]).removesuffix("."))
+                elif new in probe:
+                    _add(probe.replace(new, orig_lit).removesuffix("."))
+                    pos = probe.find(new)
+                    while pos != -1:
+                        inv = probe[:pos] + orig_lit + probe[pos + len(new) :]
+                        if inv.replace(orig_lit, new) == probe:
+                            _add(inv.removesuffix("."))
+                        pos = probe.find(new, pos + 1)
         _expand_wrapper_aliases()
     return cands
 
@@ -341,11 +433,7 @@ def _is_excluded(
     prefix: str,
     exclusions: Sequence[str],
     hf_to_vllm_mapper: Any = None,
-    *,
-    is_modelopt: bool = False,
 ) -> bool:
-    if is_modelopt and any(sub in prefix for sub in VISION_SUBSTRINGS):
-        return True
     if not exclusions:
         return False
     cands = prefix_variants(prefix, hf_to_vllm_mapper)
@@ -480,7 +568,7 @@ def _resolve_single_modelopt(
         if exclusions_override is not None
         else get_modelopt_exclusions(full_config)
     )
-    if _is_excluded(prefix, exclusions, hf_to_vllm_mapper, is_modelopt=True):
+    if _is_excluded(prefix, exclusions, hf_to_vllm_mapper):
         return UnquantizedSpec()
     ql = (
         quantized_layers_override
@@ -542,7 +630,16 @@ def _resolve_single_humming(
         for k, v in full_config.items()
         if k not in ("dynamic", "moe_expert_formats", "gguf_embeddings", "ignore")
     }
-    return spec_from_block_entry(base)
+    base_spec = spec_from_block_entry(base)
+    # Unlisted vision modules must not silently inherit a top-level Ora quantization default
+    # (EXL3 / exact-wire GGUF / humming-block); pure upstream humming defaults stay untouched
+    # so stock HummingConfig delegates unchanged, and explicit dynamic (+:) rules above still
+    # take precedence when a checkpoint quantizes vision.
+    if isinstance(
+        base_spec, (ExactWireGgufSpec, ExactWireExl3Spec, HummingBlockSpec)
+    ) and any(is_vision_prefix(c) for c in prefix_variants(prefix, hf_to_vllm_mapper)):
+        return UnquantizedSpec()
+    return base_spec
 
 
 def resolve_dense_specs(
@@ -565,7 +662,7 @@ def resolve_dense_specs(
         if exclusions_override is not None
         else get_modelopt_exclusions(full_config)
     )
-    if _is_excluded(prefix, exclusions, hf_to_vllm_mapper, is_modelopt=is_modelopt):
+    if _is_excluded(prefix, exclusions, hf_to_vllm_mapper):
         return [(prefix.rsplit(".", 1)[-1], UnquantizedSpec())]
 
     def _resolve_one(p: str) -> LayerSpec | None:
@@ -691,7 +788,7 @@ def resolve_moe_sublayer_specs(
         if exclusions_override is not None
         else get_modelopt_exclusions(full_config)
     )
-    if _is_excluded(prefix, exclusions, hf_to_vllm_mapper, is_modelopt=is_modelopt):
+    if _is_excluded(prefix, exclusions, hf_to_vllm_mapper):
         return None
 
     def _resolve_one(p: str) -> LayerSpec | None:

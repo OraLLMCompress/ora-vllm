@@ -105,7 +105,7 @@ class _DeepseekV41Layout(ArchLayout):
     arch_name = "deepseek41"
     allowed_model_types = ("deepseek_v41", "deepseek_v41_text")
     copy_base_prefixes = _DEEPSEEK_V41_VISION_PREFIXES
-    required_base_weight_groups = _DEEPSEEK_V41_VISION_PREFIXES
+    required_base_weight_groups = tuple((p,) for p in _DEEPSEEK_V41_VISION_PREFIXES)
     requires_output_weight = True
 
     def __init__(

@@ -2,7 +2,11 @@
 
 - ``OraConfig`` (registered under ``"ora"``): serves Ora exact-wire EXL3 / GGUF
   checkpoints (``quant_method="ora"``, ``ora_format_version=1``) with strict
-  weight-completeness tracking and multimodal vision-weight validation.
+  weight-completeness tracking for Ora-quantized layers, early safetensors
+  vision-encoder header verification, and post-load weight/stacked-shard checks
+  on unquantized vision ``LinearBase`` layers (stock ``DefaultModelLoader`` does
+  not track ``quant_config=None`` towers, non-``LinearBase`` vision modules, or
+  absent biases on non-stacked linears).
 - ``OraHummingConfig`` (registered under ``"humming"``): handles Ora EXL3 and
   GGUF exact-wire checkpoints (dense, bucketed MoE, uniform/mixed MoE, GGUF
   embeddings/lm_head) and delegates any pure upstream ``humming`` layer straight
@@ -16,7 +20,7 @@
 
 from __future__ import annotations
 
-import json
+import functools
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -25,7 +29,12 @@ from typing import Any
 import torch
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe import RoutedExperts
-from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.layers.linear import (
+    LinearBase,
+    StackedColumnParallelLinear,
+    UnquantizedLinearMethod,
+    register_weight_loader_v2_supported_method,
+)
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.humming import HummingConfig
 from vllm.model_executor.layers.quantization.modelopt import ModelOptMixedPrecisionConfig
@@ -70,11 +79,14 @@ from ora_vllm.plugin.recipe import (
     forward_map_quantized_layers,
     get_modelopt_exclusions,
     get_modelopt_quantized_layers,
+    has_vision_encoder_weights,
     is_modelopt_gguf_config,
+    is_vision_prefix,
     prefix_variants,
     resolve_dense_specs,
     resolve_moe_sublayer_specs,
 )
+from ora_vllm.plugin.safetensors_io import read_local_safetensors_metadata_strict
 
 logger = logging.getLogger("ora_vllm.quant_config")
 
@@ -102,6 +114,7 @@ def _resolve_ora_quant_method(
     track_completeness: bool = False,
     quantized_layers_override: Mapping[str, Any] | None = None,
     exclusions_override: Sequence[str] | None = None,
+    allow_upstream_humming: bool = True,
 ) -> tuple[bool, QuantizeMethodBase | None]:
     """Return ``(handled, method_or_None)`` for Ora-owned GGUF/EXL3 layers."""
     _prepare_runtime_once()
@@ -114,9 +127,7 @@ def _resolve_ora_quant_method(
     )
     if isinstance(layer, (VocabParallelEmbedding, ParallelLMHead)):
         is_backbone = _is_backbone_model()
-        vocab_excluded = _is_excluded(
-            prefix, exclusions, hf_to_vllm_mapper, is_modelopt=is_modelopt
-        )
+        vocab_excluded = _is_excluded(prefix, exclusions, hf_to_vllm_mapper)
         if not vocab_excluded:
             if isinstance(layer, ParallelLMHead):
                 trellis = resolve_lm_head_trellis_spec(full_config, prefix, hf_to_vllm_mapper)
@@ -157,7 +168,7 @@ def _resolve_ora_quant_method(
 
     # 2. Routed MoE experts
     if isinstance(layer, RoutedExperts):
-        if _is_excluded(prefix, exclusions, hf_to_vllm_mapper, is_modelopt=is_modelopt):
+        if _is_excluded(prefix, exclusions, hf_to_vllm_mapper):
             return False, None
         bucket_entry = expert_formats_entry(full_config, prefix, hf_to_vllm_mapper)
         if bucket_entry is not None:
@@ -186,6 +197,11 @@ def _resolve_ora_quant_method(
                 track_completeness=track_completeness,
             )
         if isinstance(s13, UpstreamHummingSpec) and isinstance(s2, UpstreamHummingSpec):
+            if not allow_upstream_humming:
+                raise ValueError(
+                    f"{prefix}: quant_method='ora' does not support upstream humming MoE specs "
+                    f"(w13={s13.raw_config!r}, w2={s2.raw_config!r})"
+                )
             return False, None
         raise ValueError(
             f"{prefix}: unsupported MoE quantization specs w13={s13!r}, w2={s2!r} "
@@ -210,6 +226,11 @@ def _resolve_ora_quant_method(
         if all(isinstance(sp, UnquantizedSpec) for sp in specs):
             return True, UnquantizedLinearMethod()
         if all(isinstance(sp, UpstreamHummingSpec) for sp in specs):
+            if not allow_upstream_humming:
+                raise ValueError(
+                    f"{prefix}: quant_method='ora' does not support upstream humming linear spec "
+                    "(only Ora exact-wire GGUF/EXL3, Q8_0/Q2_0 block_quant, and unquantized layers are supported)"
+                )
             return False, None
         if all(
             isinstance(sp, (ExactWireGgufSpec, ExactWireExl3Spec, HummingBlockSpec, UnquantizedSpec))
@@ -333,56 +354,102 @@ class OraHummingConfig(HummingConfig):
         return super().get_quant_method(layer, prefix)
 
 
-# Vision encoder module path components and multimodal connector/projector components
-# (connectors alone do not satisfy a declared vision encoder).
-_VISION_ENCODER_PARTS = frozenset(
-    {"vision_tower", "vision_model", "vision_encoder", "visual", "vision"}
-)
-_VISION_CONNECTOR_PARTS = frozenset(
-    {
-        "merger",
-        "deepstack_merger_list",
-        "multi_modal_projector",
-        "mm_projector",
-        "vision_language_projection",
-        "projector",
-        "connector",
-    }
-)
-
-
-def _has_vision_encoder_weights(tensor_names: Any) -> bool:
-    for name in tensor_names:
-        if name == "__metadata__" or not isinstance(name, str):
-            continue
-        parts = name.split(".")
-        if any(part in _VISION_CONNECTOR_PARTS for part in parts):
-            continue
-        if any(part in _VISION_ENCODER_PARTS for part in parts):
-            return True
-    return False
-
-
-def _checkpoint_tensor_names(model_ref: str, *, revision: str | None = None) -> set[str]:
-    """Return tensor names in the loader's selected safetensors shards for a local dir or Hub repo."""
+def _checkpoint_tensor_names(
+    model_ref: str, *, revision: str | None = None, load_format: str | None = None
+) -> set[str]:
+    """Return verified tensor names in the loader's selected safetensors shards."""
     model_path = Path(model_ref)
-    if model_path.is_dir():
-        idx_path = model_path / "model.safetensors.index.json"
-        if idx_path.is_file():
-            try:
-                raw_idx = json.loads(idx_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise ValueError(
-                    f"Ora checkpoint {model_ref} has unreadable model.safetensors.index.json: {exc}"
-                ) from exc
-            wm = raw_idx.get("weight_map") if isinstance(raw_idx, dict) else None
-            if not isinstance(wm, dict) or not wm:
-                return set()
-            return {k for k in wm if isinstance(k, str)}
+    if model_path.exists():
+        if (
+            model_path.is_dir()
+            and not any(model_path.glob("*.safetensors"))
+            and not (model_path / "model.safetensors.index.json").is_file()
+            and not (model_path / "consolidated.safetensors.index.json").is_file()
+        ):
+            return set()
+        meta = read_local_safetensors_metadata_strict(
+            model_path,
+            load_format=load_format or "auto",
+            allow_external_symlinks=True,
+        )
+        return set(meta.keys())
     meta = get_safetensors_params_metadata(model_ref, revision=revision)
     if not isinstance(meta, dict):
         return set()
     return {k for k in meta if k != "__metadata__" and isinstance(k, str)}
+
+
+@register_weight_loader_v2_supported_method
+class _TrackedUnquantizedLinearMethod(UnquantizedLinearMethod):
+    """Unquantized vision linear method that verifies post-load weight and stacked-shard delivery.
+
+    Checks ``weight`` delivery on every routed vision ``LinearBase`` and verifies both
+    weight and bias shards on ``StackedColumnParallelLinear`` layers (including rejecting
+    completely unloaded stacked biases). Under stock ``DefaultModelLoader``, non-stacked
+    biases, non-``LinearBase`` vision modules, and ``quant_config=None`` towers remain
+    outside ``QuantizationConfig`` visibility.
+    """
+
+    def __init__(self, *, prefix: str) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self._weight_loaded = False
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        orig_loader = extra_weight_attrs.pop("weight_loader")
+
+        @functools.wraps(orig_loader)
+        def _tracked_loader(*args: Any, **kwargs: Any) -> Any:
+            res = orig_loader(*args, **kwargs)
+            self._weight_loaded = True
+            return res
+
+        extra_weight_attrs["weight_loader"] = _tracked_loader
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight_loaded = self._weight_loaded
+        self._weight_loaded = False
+        missing_shards: list[str] = []
+        if isinstance(layer, StackedColumnParallelLinear):
+            bias = getattr(layer, "bias", None)
+            if (
+                isinstance(bias, torch.Tensor)
+                and bias.numel() > 0
+                and "bias" not in layer.loaded_shard_ids
+            ):
+                missing_shards.append("bias")
+            missing_shards.extend(layer.pop_missing_shards())
+        weight = getattr(layer, "weight", None)
+        if isinstance(weight, torch.Tensor) and weight.numel() > 0 and not weight_loaded:
+            raise RuntimeError(
+                f"Ora multimodal checkpoint did not load required vision weight "
+                f"'{self.prefix}.weight'; pass --language-model-only for text-only serving."
+            )
+        if missing_shards:
+            raise RuntimeError(
+                f"Ora multimodal checkpoint did not load required vision shards "
+                f"{missing_shards} for {self.prefix!r}; pass --language-model-only "
+                "for text-only serving."
+            )
+        super().process_weights_after_loading(layer)
 
 
 class OraConfig(OraHummingConfig):
@@ -430,8 +497,16 @@ class OraConfig(OraHummingConfig):
         if mc is None or not getattr(mc, "is_multimodal_model", False):
             self._vision_checked = True
             return
+        lc = getattr(vcfg, "load_config", None) if vcfg is not None else None
+        load_format = str(getattr(lc, "load_format", "") or "").strip().lower() or None
         hf_cfg = getattr(mc, "hf_config", None)
-        if hf_cfg is None or getattr(hf_cfg, "vision_config", None) is None:
+        vision_field: str | None = None
+        if hf_cfg is not None:
+            if getattr(hf_cfg, "vision_config", None) is not None:
+                vision_field = "vision_config"
+            elif int(getattr(hf_cfg, "vision_n_layers", 0) or 0) > 0:
+                vision_field = "vision_n_layers"
+        if vision_field is None:
             self._vision_checked = True
             return
         mm_cfg = getattr(mc, "multimodal_config", None)
@@ -440,26 +515,41 @@ class OraConfig(OraHummingConfig):
                 self._vision_checked = True
                 return
             get_lim = getattr(mm_cfg, "get_limit_per_prompt", None)
-            if callable(get_lim) and get_lim("image") == 0 and get_lim("video") == 0:
-                self._vision_checked = True
-                return
+            if callable(get_lim):
+                vision_mods: tuple[str, ...] = ("image", "video")
+                try:
+                    from vllm.multimodal import MULTIMODAL_REGISTRY
+
+                    supported = MULTIMODAL_REGISTRY.get_processing_info(
+                        mc
+                    ).get_supported_mm_limits()
+                    matched = tuple(m for m in ("image", "video") if m in supported)
+                    if matched:
+                        vision_mods = matched
+                except Exception:
+                    pass
+                if all(get_lim(m) == 0 for m in vision_mods):
+                    self._vision_checked = True
+                    return
         model_ref = getattr(mc, "model", None)
         if not isinstance(model_ref, (str, Path)) or not str(model_ref):
             raise ValueError(
-                "Ora checkpoint declares vision_config, but model_config.model is unavailable to "
+                f"Ora checkpoint declares {vision_field}, but model_config.model is unavailable to "
                 "verify vision encoder weights; pass --language-model-only for text-only serving."
             )
         tensor_names = _checkpoint_tensor_names(
-            str(model_ref), revision=getattr(mc, "revision", None)
+            str(model_ref),
+            revision=getattr(mc, "revision", None),
+            load_format=load_format,
         )
         if not tensor_names:
             raise ValueError(
-                f"Ora checkpoint {model_ref} declares vision_config, but no safetensors tensor "
+                f"Ora checkpoint {model_ref} declares {vision_field}, but no safetensors tensor "
                 "metadata could be verified; pass --language-model-only for text-only serving."
             )
-        if not _has_vision_encoder_weights(tensor_names):
+        if not has_vision_encoder_weights(tensor_names):
             raise ValueError(
-                f"Ora checkpoint {model_ref} declares vision_config but contains no vision encoder "
+                f"Ora checkpoint {model_ref} declares {vision_field} but contains no vision encoder "
                 "weights in its safetensors shards; pass --language-model-only for text-only serving."
             )
         self._vision_checked = True
@@ -468,20 +558,31 @@ class OraConfig(OraHummingConfig):
         self, layer: torch.nn.Module, prefix: str
     ) -> QuantizeMethodBase | None:
         self._validate_multimodal_weights_once()
+        mappers = active_mappers(self)
         handled, method = _resolve_ora_quant_method(
             self.full_config,
             layer,
             prefix,
             is_modelopt=False,
-            hf_to_vllm_mapper=active_mappers(self),
+            hf_to_vllm_mapper=mappers,
             packed_modules_mapping=self.packed_modules_mapping,
             moe_vram_budget=self._resolve_moe_vram_budget(),
             track_completeness=True,
             exclusions_override=effective_exclusions(self),
+            allow_upstream_humming=False,
+        )
+        is_backbone_vision_linear = (
+            _is_backbone_model()
+            and isinstance(layer, LinearBase)
+            and any(is_vision_prefix(c) for c in prefix_variants(prefix, mappers))
         )
         if handled:
+            if is_backbone_vision_linear and isinstance(method, UnquantizedLinearMethod):
+                return _TrackedUnquantizedLinearMethod(prefix=prefix)
             return method
         if isinstance(layer, LinearBase):
+            if is_backbone_vision_linear:
+                return _TrackedUnquantizedLinearMethod(prefix=prefix)
             return UnquantizedLinearMethod()
         return None
 

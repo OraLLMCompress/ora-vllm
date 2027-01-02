@@ -985,3 +985,159 @@ def test_gguf_tying_bidirectional_sync_across_root_and_text_config(
         False,
         True,
     )
+
+
+def test_direct_gguf_base_weight_completeness_handles_tuple_groups_shards_pp_and_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Base-weight completeness checks nested tuple groups, stacked shards, PP stages, and None."""
+    from vllm.distributed import parallel_state as ps
+    from vllm.model_executor.layers.linear import QKVParallelLinear
+
+    from ora_vllm.plugin import gguf_direct as gd
+    from ora_vllm.plugin.gguf_pack.arch.deepseek_v41 import _DeepseekV41Layout
+    from ora_vllm.plugin.gguf_pack.arch.muse_glimmer import _MuseGlimmerLayout
+    from ora_vllm.plugin.gguf_pack.arch.nemochonk import _NemochonkLayout
+
+    monkeypatch.setattr(ps, "_TP", SimpleNamespace(rank_in_group=0, world_size=1))
+
+    # Layout prefix contracts: Muse bare vision_encoder, DeepSeek tuple groups, NemoChonk mm_embeddings.
+    assert "vision_encoder." in _MuseGlimmerLayout.copy_base_prefixes
+    assert "vision_encoder." in _MuseGlimmerLayout.required_base_weight_groups[0]
+    assert all(isinstance(g, tuple) for g in _DeepseekV41Layout.required_base_weight_groups)
+    assert "mm_embeddings.patch_merger." in _NemochonkLayout.copy_base_prefixes
+    assert "mm_embeddings.pre_mm_projector_norm." in _NemochonkLayout.copy_base_prefixes
+
+    class _VisionModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.wrapper = torch.nn.Module()
+            self.wrapper.vision_encoder = torch.nn.Module()
+            self.wrapper.vision_encoder.conv1_linear = torch.nn.Linear(2, 2, bias=False)
+            self.wrapper.vision_encoder.qkv_proj = QKVParallelLinear(
+                8, 4, 2, bias=True, params_dtype=torch.bfloat16, disable_tp=True
+            )
+            self.wrapper.vision_encoder.positional_embedding_vlm = torch.nn.Parameter(
+                torch.zeros(2, 2), requires_grad=False
+            )
+            self.vision_adapter = torch.nn.Linear(2, 2, bias=False)
+            self.vision_projection = torch.nn.Linear(2, 2, bias=False)
+            self.lm_body = torch.nn.Linear(2, 2, bias=False)
+
+    muse_layout = SimpleNamespace(
+        copy_base_prefixes=_MuseGlimmerLayout.copy_base_prefixes,
+        required_base_weight_groups=_MuseGlimmerLayout.required_base_weight_groups,
+    )
+    model = _VisionModel()
+    qkv = model.wrapper.vision_encoder.qkv_proj
+    all_vision_loaded = {
+        "wrapper.vision_encoder.conv1_linear.weight",
+        "wrapper.vision_encoder.qkv_proj.weight",
+        "wrapper.vision_encoder.qkv_proj.bias",
+        "wrapper.vision_encoder.positional_embedding_vlm",
+        "vision_adapter.weight",
+        "vision_projection.weight",
+    }
+
+    # 1. Complete load with all stacked weight & bias shards passes.
+    for sid in ("q", "k", "v"):
+        qkv.weight.weight_loader(qkv.weight, torch.ones(8, 8, dtype=torch.bfloat16), sid)
+        qkv.bias.weight_loader(qkv.bias, torch.ones(8, dtype=torch.bfloat16), sid)
+    gd._verify_base_weight_completeness(model, all_vision_loaded, layout=muse_layout)
+
+    # 2. Missing an entire materialized required group fails loudly.
+    with pytest.raises(RuntimeError, match="required non-LM weight groups"):
+        gd._verify_base_weight_completeness(
+            model, all_vision_loaded - {"vision_projection.weight"}, layout=muse_layout
+        )
+
+    # 3. Missing one non-stacked vision parameter fails loudly.
+    with pytest.raises(RuntimeError, match="positional_embedding_vlm"):
+        gd._verify_base_weight_completeness(
+            model,
+            all_vision_loaded - {"wrapper.vision_encoder.positional_embedding_vlm"},
+            layout=muse_layout,
+        )
+
+    # 4. Partially loaded fused qkv_proj weight (q+k loaded, v missing) fails even when in `loaded`.
+    for sid in ("q", "k"):
+        qkv.weight.weight_loader(qkv.weight, torch.ones(8, 8, dtype=torch.bfloat16), sid)
+    with pytest.raises(RuntimeError, match=r"qkv_proj\.weight\.v"):
+        gd._verify_base_weight_completeness(model, all_vision_loaded, layout=muse_layout)
+
+    # 5. Partially loaded fused qkv_proj bias (all weights loaded, v bias missing) fails loudly.
+    for sid in ("q", "k", "v"):
+        qkv.weight.weight_loader(qkv.weight, torch.ones(8, 8, dtype=torch.bfloat16), sid)
+    for sid in ("q", "k"):
+        qkv.bias.weight_loader(qkv.bias, torch.ones(8, dtype=torch.bfloat16), sid)
+    with pytest.raises(RuntimeError, match=r"qkv_proj\.bias\.v"):
+        gd._verify_base_weight_completeness(model, all_vision_loaded, layout=muse_layout)
+
+    # 6. Pipeline-parallel rank > 0 with stubbed/unmaterialized vision tower passes cleanly.
+    class _LaterStageModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.vision_encoder = torch.nn.Module()  # 0 materialized parameters
+            self.lm_body = torch.nn.Linear(2, 2, bias=False)
+
+    gd._verify_base_weight_completeness(_LaterStageModel(), set(), layout=muse_layout)
+
+    # 7. Layout with materialized required groups returning None fails explicitly with "returned None".
+    with pytest.raises(RuntimeError, match="returned None"):
+        gd._verify_base_weight_completeness(model, None, layout=muse_layout)
+
+    # 8. NemoChonk / Pixtral (no required_base_weight_groups, stock load_weights returns None):
+    # complete stacked shards + all base tensors streamed pass; partial QKV shard or missing streamed base fail.
+    nemo_layout = SimpleNamespace(
+        copy_base_prefixes=_NemochonkLayout.copy_base_prefixes,
+        required_base_weight_groups=(),
+    )
+    base_names = {"vision_encoder.qkv_proj.weight", "vision_language_adapter.w_in.weight"}
+    for sid in ("q", "k", "v"):
+        qkv.weight.weight_loader(qkv.weight, torch.ones(8, 8, dtype=torch.bfloat16), sid)
+        qkv.bias.weight_loader(qkv.bias, torch.ones(8, dtype=torch.bfloat16), sid)
+    gd._verify_base_weight_completeness(
+        model, None, layout=nemo_layout, yielded_names=set(base_names), base_weight_names=base_names
+    )
+
+    for sid in ("q", "k"):
+        qkv.weight.weight_loader(qkv.weight, torch.ones(8, 8, dtype=torch.bfloat16), sid)
+    with pytest.raises(RuntimeError, match=r"qkv_proj\.weight\.v"):
+        gd._verify_base_weight_completeness(
+            model, None, layout=nemo_layout, yielded_names=set(base_names), base_weight_names=base_names
+        )
+
+    # Omitting even 1 of N base tensors from yielded_names fails when load_weights returns None.
+    with pytest.raises(RuntimeError, match="did not stream 1 base non-LM tensor"):
+        gd._verify_base_weight_completeness(
+            model,
+            None,
+            layout=nemo_layout,
+            yielded_names={"vision_encoder.qkv_proj.weight"},
+            base_weight_names=base_names,
+        )
+
+    # 9. Non-vision alias preceding a vision alias must NOT prematurely drain stacked shard records.
+    class _AliasedVisionModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            shared_qkv = QKVParallelLinear(
+                8, 4, 2, bias=False, params_dtype=torch.bfloat16, disable_tp=True
+            )
+            self.aaa_text_alias = shared_qkv
+            self.vision_encoder = torch.nn.Module()
+            self.vision_encoder.qkv_proj = shared_qkv
+
+    aliased_model = _AliasedVisionModel()
+    for sid in ("q", "k"):
+        aliased_model.vision_encoder.qkv_proj.weight.weight_loader(
+            aliased_model.vision_encoder.qkv_proj.weight,
+            torch.ones(8, 8, dtype=torch.bfloat16),
+            sid,
+        )
+    with pytest.raises(RuntimeError, match=r"vision_encoder\.qkv_proj\.weight\.v"):
+        gd._verify_base_weight_completeness(
+            aliased_model,
+            {"vision_encoder.qkv_proj.weight"},
+            layout=nemo_layout,
+        )
